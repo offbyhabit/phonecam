@@ -314,93 +314,114 @@ fun MainScreen(
                                             fontWeight = FontWeight.SemiBold,
                                             letterSpacing = 1.sp
                                         )
-                                        BasicTextField(
-                                            value = hostIp,
-                                            onValueChange = onHostIpChange,
-                                            singleLine = true,
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                            textStyle = TextStyle(
-                                                color = TextPrimary,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 13.sp
-                                            ),
-                                            cursorBrush = SolidColor(TextPrimary),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .padding(start = 12.dp)
+                                    BasicTextField(
+                                        value = hostIp,
+                                        onValueChange = onHostIpChange,
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                        textStyle = TextStyle(
+                                            color = TextPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 13.sp
+                                        ),
+                                        cursorBrush = SolidColor(TextPrimary),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(start = 12.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = when {
+                                        discoveredHosts.isNotEmpty() -> "${discoveredHosts.size} host(s) on LAN"
+                                        isScanningLan -> "Scanning UDP :9001…"
+                                        else -> "Tap Auto-Detect to find Linux host"
+                                    },
+                                    color = TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.5.sp
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            if (isScanningLan) Color.White.copy(alpha = 0.22f)
+                                            else PrimaryFill
                                         )
-                                        Box(
+                                        .border(
+                                            0.5.dp,
+                                            Color.White.copy(alpha = 0.26f),
+                                            RoundedCornerShape(999.dp)
+                                        )
+                                        .clickable { onToggleLanScan() }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = if (isScanningLan) "Scanning" else "Auto-Detect",
+                                        color = if (isScanningLan) TextPrimary else PrimaryFg,
+                                        fontFamily = FontFamily.SansSerif,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+
+                            if (vpnActive) {
+                                Text(
+                                    text = "VPN active — LAN may be blocked",
+                                    color = SemAmber,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.5.sp
+                                )
+                            }
+
+                            if (discoveredHosts.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    discoveredHosts.forEach { host ->
+                                        val isSelected = host.ip == hostIp
+                                        Row(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(999.dp))
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
                                                 .background(
-                                                    if (isScanningLan) Color.White.copy(alpha = 0.20f)
-                                                    else Color.White.copy(alpha = 0.10f)
+                                                    if (isSelected) Color.White.copy(alpha = 0.14f)
+                                                    else Color.Black.copy(alpha = 0.22f)
                                                 )
-                                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
-                                                .clickable { onToggleLanScan() }
-                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                                .border(
+                                                    0.5.dp,
+                                                    if (isSelected) Color.White.copy(alpha = 0.34f)
+                                                    else Color.White.copy(alpha = 0.12f),
+                                                    RoundedCornerShape(12.dp)
+                                                )
+                                                .clickable { onSelectDiscoveredHost(host) }
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(SemGreen)
+                                            )
                                             Text(
-                                                text = if (isScanningLan) "Scanning" else "Auto-Detect",
+                                                text = "${host.host} · ${host.ip}",
                                                 color = TextPrimary,
                                                 fontFamily = FontFamily.Monospace,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
                                 }
-
-                                if (vpnActive) {
-                                    Text(
-                                        text = "VPN active · local LAN UDP broadcasts may be blocked",
-                                        color = SemAmber,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.5.sp
-                                    )
-                                }
-
-                                if (discoveredHosts.isNotEmpty()) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        discoveredHosts.forEach { host ->
-                                            val isSelected = host.ip == hostIp
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(12.dp))
-                                                    .background(
-                                                        if (isSelected) Color.White.copy(alpha = 0.14f)
-                                                        else Color.Black.copy(alpha = 0.22f)
-                                                    )
-                                                    .border(
-                                                        0.5.dp,
-                                                        if (isSelected) Color.White.copy(alpha = 0.34f)
-                                                        else Color.White.copy(alpha = 0.12f),
-                                                        RoundedCornerShape(12.dp)
-                                                    )
-                                                    .clickable { onSelectDiscoveredHost(host) }
-                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(6.dp)
-                                                        .clip(CircleShape)
-                                                        .background(SemGreen)
-                                                )
-                                                Text(
-                                                    text = "${host.host} · ${host.ip}",
-                                                    color = TextPrimary,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                            }
                             }
                         } else {
                             Text(

@@ -64,6 +64,8 @@ class VideoStreamPipeline(
     private var isStreaming = false
     @Volatile
     private var isClosed = true
+    @Volatile
+    private var isSessionActive = false
 
     private var currentControls = CameraControls()
     private var activeCodec = VideoCodec.H264
@@ -307,12 +309,26 @@ class VideoStreamPipeline(
                             return
                         }
                         captureSession = session
+                        isSessionActive = true
                     }
                     onLog("CaptureSession configured (${targets.size} surfaces)")
                     applyRepeatingRequest(fps, includePreview = validPreview != null)
                 }
 
+                override fun onClosed(session: CameraCaptureSession) {
+                    synchronized(stateLock) {
+                        if (captureSession === session) {
+                            isSessionActive = false
+                            captureSession = null
+                        }
+                    }
+                }
+
                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                    synchronized(stateLock) {
+                        isSessionActive = false
+                        if (captureSession === session) captureSession = null
+                    }
                     if (isClosed) return
                     if (validPreview != null) {
                         onLog("Session with preview rejected; retrying encoder-only")
@@ -339,7 +355,7 @@ class VideoStreamPipeline(
     fun updateControls(controls: CameraControls, targetFps: Int = activeFps) {
         synchronized(stateLock) {
             currentControls = controls
-            if (isClosed || !isStreaming || cameraDevice == null || captureSession == null) {
+            if (isClosed || !isStreaming || !isSessionActive || cameraDevice == null || captureSession == null) {
                 return
             }
         }
@@ -350,7 +366,7 @@ class VideoStreamPipeline(
 
     private fun applyRepeatingRequest(targetFps: Int, includePreview: Boolean) {
         synchronized(stateLock) {
-            if (isClosed || !isStreaming) return
+            if (isClosed || !isStreaming || !isSessionActive) return
             val device = cameraDevice ?: return
             val session = captureSession ?: return
             val encSurface = encoderSurface ?: return
@@ -458,6 +474,7 @@ class VideoStreamPipeline(
         synchronized(stateLock) {
             isClosed = true
             isStreaming = false
+            isSessionActive = false
             oldSession = captureSession
             oldDevice = cameraDevice
             oldCodec = mediaCodec

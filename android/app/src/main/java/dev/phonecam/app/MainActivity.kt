@@ -351,6 +351,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startStream() {
+        if (transport == TransportMode.WIFI) {
+            vpnActive = lanDiscovery.isVpnActive()
+            if (!lanDiscovery.isWifiConnected()) {
+                errorMessage = "ERR: No Wi-Fi connection"
+                streamState = StreamState.ERROR
+                appendLog("ERR: No Wi-Fi connection")
+                return
+            }
+        }
+
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             hasPermission = false
             errorMessage = "ERR: camera denied"
