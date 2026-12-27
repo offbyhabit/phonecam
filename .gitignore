@@ -1,0 +1,30 @@
+# Binaries & build artifacts
+bin/
+/phonecam
+*.exe
+*.out
+
+# Android / Gradle local & build files
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties
+android/.idea/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Secrets & environment
+.env
+.env.*
+*.key
+*.pem
+*.jks
+*.keystore
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~

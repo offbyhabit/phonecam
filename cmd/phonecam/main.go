@@ -1,0 +1,73 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"phonecam/internal/config"
+	"phonecam/internal/pipeline"
+	"phonecam/internal/server"
+	"phonecam/internal/state"
+	"phonecam/web"
+)
+
+func main() {
+	cfg := config.ParseFlags()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	store := state.NewStore(
+		cfg.V4L2Device,
+		cfg.DefaultWidth,
+		cfg.DefaultHeight,
+		cfg.DefaultFPS,
+		cfg.DefaultBitrate,
+		cfg.DemoMode,
+	)
+
+	aiStage := pipeline.NewModularBackgroundStage(cfg.AIWorkerSocket, cfg.BackgroundsDir)
+	previewHub := pipeline.NewPreviewHub()
+	mgr := pipeline.NewManager(cfg, store, aiStage, previewHub)
+
+	probe := mgr.Probe(ctx)
+	log.Printf("PhoneCam controller starting on %s | v4l2=%s (%s) | scrcpy=%v | adb=%v | ffmpeg=%v",
+		cfg.ListenAddr,
+		cfg.V4L2Device,
+		probe.V4L2.Summary,
+		probe.ScrcpyFound,
+		probe.ADBFound,
+		probe.FFmpegFound,
+	)
+
+	if cfg.DemoMode {
+		if err := mgr.Start(ctx); err != nil {
+			log.Printf("demo pipeline start failed: %v", err)
+		}
+	}
+
+	srv := server.New(ctx, cfg, store, mgr, previewHub, web.Assets)
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		log.Println("Shutting down PhoneCam controller...")
+		mgr.Stop()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("server error: %v", err)
+	}
+}

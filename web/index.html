@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PhoneCam — Virtual Camera</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Full-viewport live video preview canvas + WebGL optical refraction overlay -->
+  <div class="viewport-stage">
+    <canvas id="previewCanvas" class="preview-canvas"></canvas>
+    <canvas id="glassCanvas" class="glass-webgl-canvas"></canvas>
+    <img id="mjpegSource" class="hidden-stream" alt="" crossorigin="anonymous" />
+
+    <!-- Minimal viewfinder empty state -->
+    <div id="idleOverlay" class="idle-overlay">
+      <div class="viewfinder-frame">
+        <span class="crop-mark tl"></span>
+        <span class="crop-mark tr"></span>
+        <span class="crop-mark bl"></span>
+        <span class="crop-mark br"></span>
+        <div class="viewfinder-center">
+          <div id="idleLabel" class="viewfinder-label">NO SIGNAL · /dev/video10</div>
+          <div class="viewfinder-actions">
+            <lg-button id="btnQuickStart" tone="light" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">Connect</lg-button>
+            <lg-button id="btnQuickDemo" tone="clear" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">Test Feed</lg-button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top floating hardware HUD -->
+  <header class="top-bar">
+    <lg-panel id="hudPill" class="hud-pill" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">
+      <div class="hud-bar">
+        <span id="statusDot" class="tally-dot idle" title="Signal status"></span>
+        <span id="pillMode" class="hud-mode">USB</span>
+        <span class="hud-sep"></span>
+        <span id="pillRes" class="hud-mono">1080p</span>
+        <span class="hud-sep"></span>
+        <span id="pillFps" class="hud-mono">0fps</span>
+        <span class="hud-sep"></span>
+        <span id="pillBitrate" class="hud-mono">16.0 Mbps</span>
+        <span class="hud-sep"></span>
+        <span id="pillDevice" class="hud-mono muted">/dev/video10</span>
+      </div>
+    </lg-panel>
+
+    <div class="top-actions">
+      <lg-button id="btnCommands" tone="clear" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90" title="Inspect backend pipeline">
+        <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>CLI</span>
+      </lg-button>
+      <lg-button id="btnStreamToggle" tone="light" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90" title="Start or stop stream">
+        <span id="streamBtnDot" class="btn-tally hidden"></span>
+        <span id="streamBtnLabel">Start</span>
+      </lg-button>
+    </div>
+  </header>
+
+  <!-- CLI Pipeline Inspector Drawer -->
+  <lg-panel id="cliDrawer" class="cli-drawer hidden" radius="20" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">
+    <div class="drawer-header">
+      <div>
+        <h3>Pipeline Commands</h3>
+        <p class="muted">Active <code>v4l2loopback</code>, <code>adb</code>, <code>scrcpy</code> &amp; <code>ffmpeg</code> graph</p>
+      </div>
+      <button id="btnCloseCli" class="btn-icon" aria-label="Close">✕</button>
+    </div>
+    <div class="cli-blocks">
+      <div class="cli-block">
+        <span class="cli-label">v4l2loopback</span>
+        <pre id="cliV4L2"></pre>
+      </div>
+      <div class="cli-block">
+        <span class="cli-label">Ingest</span>
+        <pre id="cliIngest"></pre>
+      </div>
+      <div class="cli-block">
+        <span class="cli-label">Filter &amp; Sink</span>
+        <pre id="cliFFmpeg"></pre>
+      </div>
+    </div>
+  </lg-panel>
+
+  <!-- Bottom Collapsible Liquid Glass Control Dock -->
+  <section id="controlDock" class="dock-wrapper">
+    <div class="dock-header">
+      <lg-navbar id="dockNavbar" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">
+        <button data-tab="connection" aria-current="page">
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><rect x="7" y="2" width="10" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          <span>Link</span>
+        </button>
+        <button data-tab="image">
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <span>Image</span>
+        </button>
+        <button data-tab="effects">
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><polygon points="12 3 14.4 8.6 20.5 9.2 15.9 13.2 17.3 19.2 12 16 6.7 19.2 8.1 13.2 3.5 9.2 9.6 8.6 12 3"/></svg>
+          <span>Look</span>
+        </button>
+        <button data-tab="background">
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <span>Matte</span>
+        </button>
+      </lg-navbar>
+
+      <div class="dock-utility">
+        <lg-button id="btnReset" tone="clear" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90" title="Reset adjustments">
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          <span>Reset</span>
+        </lg-button>
+        <lg-button id="btnCollapseDock" tone="clear" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90" title="Toggle dock">
+          <svg id="collapseChevron" class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="6 9 12 15 18 9"/></svg>
+        </lg-button>
+      </div>
+    </div>
+
+    <lg-panel id="dockPanel" class="dock-panel" radius="20" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">
+      <!-- Tab 1: Link / Connection -->
+      <div class="tab-pane active" data-pane="connection">
+        <div class="pane-grid conn-grid">
+          <div class="control-group span-2-md">
+            <label class="group-label">Transport</label>
+            <lg-segmented id="modeSegmented" value="usb" label="Transport Mode">
+              <button value="usb">USB</button>
+              <button value="wifi">WiFi</button>
+              <button value="rtsp">RTSP</button>
+              <button value="srt">SRT</button>
+              <button value="demo">Test</button>
+            </lg-segmented>
+          </div>
+
+          <div class="control-group" id="wifiGroup">
+            <label class="group-label">WiFi ADB</label>
+            <div class="input-row">
+              <input id="inputWifiIp" type="text" placeholder="192.168.1.100" />
+              <input id="inputWifiPort" type="number" class="port-input" value="5555" min="1" max="65535" />
+            </div>
+          </div>
+
+          <div class="control-group hidden" id="streamUrlGroup">
+            <label class="group-label">Stream URL</label>
+            <input id="inputStreamUrl" type="text" placeholder="rtsp://192.168.1.100:8554/live" />
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Sensor</label>
+            <div class="input-row">
+              <select id="selectFacing">
+                <option value="back">Rear</option>
+                <option value="front">Front</option>
+              </select>
+              <lg-button id="btnApplyConn" tone="light" radius="capsule" refraction="14" bezel="0.45" curvature="3" ior="1.5" chroma="0.08" blur="2" specular="0.7" light-angle="-90">Apply</lg-button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Status</label>
+            <div class="inline-status" id="probeBadges">
+              <span class="status-item" id="probeV4L2"><span class="dot warn"></span>v4l2</span>
+              <span class="status-item" id="probeScrcpy"><span class="dot warn"></span>scrcpy</span>
+              <span class="status-item" id="probeFFmpeg"><span class="dot warn"></span>ffmpeg</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Image Adjustments -->
+      <div class="tab-pane" data-pane="image">
+        <div class="sliders-grid">
+          <div class="slider-item">
+            <div class="slider-head"><span>Exposure</span><output id="valExposure">0.00</output></div>
+            <lg-slider id="slExposure" min="-1" max="1" step="0.05" value="0" label="Exposure"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>White Bal</span><output id="valWhiteBalance">5600K</output></div>
+            <lg-slider id="slWhiteBalance" min="2500" max="8500" step="100" value="5600" label="White Balance"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>Sharpness</span><output id="valSharpness">0.35</output></div>
+            <lg-slider id="slSharpness" min="0" max="2" step="0.05" value="0.35" label="Sharpness"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>Vignette</span><output id="valVignette">0.00</output></div>
+            <lg-slider id="slVignette" min="0" max="1" step="0.05" value="0" label="Vignette"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>Brightness</span><output id="valBrightness">0.00</output></div>
+            <lg-slider id="slBrightness" min="-0.5" max="0.5" step="0.02" value="0" label="Brightness"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>Contrast</span><output id="valContrast">1.00</output></div>
+            <lg-slider id="slContrast" min="0.5" max="2.0" step="0.05" value="1" label="Contrast"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>Saturation</span><output id="valSaturation">1.00</output></div>
+            <lg-slider id="slSaturation" min="0" max="2.0" step="0.05" value="1" label="Saturation"></lg-slider>
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>Zoom</span><output id="valZoom">1.00×</output></div>
+            <lg-slider id="slZoom" min="1" max="3" step="0.05" value="1" label="Zoom"></lg-slider>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Look / Effects -->
+      <div class="tab-pane" data-pane="effects">
+        <div class="pane-grid effects-grid">
+          <div class="control-group span-2">
+            <label class="group-label">Color LUT</label>
+            <lg-segmented id="lutSegmented" value="none" label="Color LUT">
+              <button value="none">Off</button>
+              <button value="cinematic">Cinema</button>
+              <button value="warm_film">Warm</button>
+              <button value="cool_teal">Teal</button>
+              <button value="bw_noir">Noir</button>
+              <button value="vivid">Vivid</button>
+            </lg-segmented>
+          </div>
+
+          <div class="slider-item">
+            <div class="slider-head"><span>Film Grain</span><output id="valFilmGrain">0.00</output></div>
+            <lg-slider id="slFilmGrain" min="0" max="1" step="0.05" value="0" label="Film Grain"></lg-slider>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Geometry</label>
+            <div class="switch-row">
+              <lg-switch id="chkMirror">Mirror Flip</lg-switch>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Matte / AI Background -->
+      <div class="tab-pane" data-pane="background">
+        <div class="pane-grid bg-grid">
+          <div class="control-group span-2">
+            <label class="group-label">Background Stage</label>
+            <lg-segmented id="bgSegmented" value="none" label="Background Stage">
+              <button value="none">Off</button>
+              <button value="soft_blur">Soft</button>
+              <button value="heavy_blur">Heavy</button>
+              <button value="custom_image">Image</button>
+            </lg-segmented>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Portrait Blur</label>
+            <div class="switch-row">
+              <lg-switch id="chkAiBlurToggle">AI Blur</lg-switch>
+            </div>
+          </div>
+
+          <div class="control-group" id="customBgGroup">
+            <label class="group-label">Replacement</label>
+            <select id="selectCustomBg">
+              <option value="studio-gradient">Studio Slate</option>
+            </select>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Engine</label>
+            <div id="aiStageInfo" class="engine-meta">ffmpeg-filter</div>
+          </div>
+        </div>
+      </div>
+    </lg-panel>
+  </section>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

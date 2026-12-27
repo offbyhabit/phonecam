@@ -1,0 +1,1 @@
+-keep class dev.phonecam.app.model.** { *; }
