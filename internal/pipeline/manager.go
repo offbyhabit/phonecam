@@ -209,6 +209,10 @@ func (m *Manager) Start(parentCtx context.Context) error {
 // ScheduleRestart debounces pipeline restarts when UI sliders move rapidly.
 func (m *Manager) ScheduleRestart(parentCtx context.Context, delay time.Duration) {
 	st := m.store.Snapshot()
+	if st.Connection.Mode == state.ModeAndroid {
+		// Active Android TCP stream is owned by the incoming :9000 socket; don't drop it.
+		return
+	}
 	if st.Telemetry.Status != state.StatusStreaming && st.Telemetry.Status != state.StatusConnecting {
 		return
 	}

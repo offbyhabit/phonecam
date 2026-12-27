@@ -234,7 +234,10 @@ func BuildAndroidPlan(cfg config.Config, st state.CameraState, aiStage Backgroun
 
 	ffmpegArgs := []string{
 		"-hide_banner", "-loglevel", "warning",
-		"-fflags", "nobuffer", "-flags", "low_delay",
+		"-flags", "low_delay",
+		"-probesize", "65536",
+		"-analyzeduration", "200000",
+		"-framerate", fmt.Sprintf("%d", minInt(st.Telemetry.TargetFPS, 30)),
 		"-f", codec, "-i", "pipe:0",
 	}
 	ffmpegArgs = append(ffmpegArgs, extraInputs...)
@@ -249,6 +252,7 @@ func BuildAndroidPlan(cfg config.Config, st state.CameraState, aiStage Backgroun
 	}
 	ffmpegArgs = append(ffmpegArgs,
 		"-map", "[out_preview]",
+		"-strict", "unofficial",
 		"-f", "image2pipe",
 		"-vcodec", "mjpeg",
 		"-q:v", "5",
@@ -303,8 +307,10 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 		}
 	case state.ModeAndroid:
 		inputArgs = []string{
-			"-fflags", "nobuffer",
 			"-flags", "low_delay",
+			"-probesize", "65536",
+			"-analyzeduration", "200000",
+			"-framerate", fmt.Sprintf("%d", minInt(st.Telemetry.TargetFPS, 30)),
 			"-f", "h264",
 			"-i", "pipe:0",
 		}
@@ -335,6 +341,7 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 	// Low-latency MJPEG preview stream written to stdout pipe for the Go web server.
 	ffmpegArgs = append(ffmpegArgs,
 		"-map", "[out_preview]",
+		"-strict", "unofficial",
 		"-f", "image2pipe",
 		"-vcodec", "mjpeg",
 		"-q:v", "5",

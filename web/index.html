@@ -127,10 +127,16 @@
             <lg-segmented id="modeSegmented" value="usb" label="Transport Mode">
               <button value="usb">USB</button>
               <button value="wifi">WiFi</button>
+              <button value="android">App</button>
               <button value="rtsp">RTSP</button>
               <button value="srt">SRT</button>
               <button value="demo">Test</button>
             </lg-segmented>
+          </div>
+
+          <div class="control-group hidden" id="androidGroup">
+            <label class="group-label">Android App Ingest</label>
+            <div id="androidIngestInfo" class="engine-meta">TCP :9000 · WS :8090 (auto-switches on connect)</div>
           </div>
 
           <div class="control-group" id="wifiGroup">

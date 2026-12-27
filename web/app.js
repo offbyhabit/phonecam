@@ -35,6 +35,8 @@ const dockPanel = document.getElementById('dockPanel');
 // Connection inputs
 const modeSegmented = document.getElementById('modeSegmented');
 const wifiGroup = document.getElementById('wifiGroup');
+const androidGroup = document.getElementById('androidGroup');
+const androidIngestInfo = document.getElementById('androidIngestInfo');
 const streamUrlGroup = document.getElementById('streamUrlGroup');
 const inputWifiIp = document.getElementById('inputWifiIp');
 const inputWifiPort = document.getElementById('inputWifiPort');
@@ -226,12 +228,25 @@ function applyState(st) {
   const active = st.telemetry.status === 'streaming' || st.telemetry.status === 'connecting';
 
   statusDot.className = `tally-dot ${st.telemetry.status}`;
-  pillMode.textContent = (st.connection.mode === 'demo' ? 'TEST' : st.connection.mode || 'usb').toUpperCase();
+  pillMode.textContent = (
+    st.connection.mode === 'demo' ? 'TEST'
+      : st.connection.mode === 'android' ? 'APP'
+        : st.connection.mode || 'usb'
+  ).toUpperCase();
   pillRes.textContent = formatResolution(st.telemetry.width, st.telemetry.height);
   pillFps.textContent = `${Math.round(st.telemetry.fps || 0)}fps`;
   pillBitrate.textContent = `${(st.telemetry.bitrateKbps / 1000).toFixed(1)} Mbps`;
   pillDevice.textContent = st.connection.v4l2Device;
-  idleLabel.textContent = `NO SIGNAL · ${st.connection.v4l2Device}`;
+  idleLabel.textContent = st.connection.mode === 'android' && st.telemetry.status === 'connecting'
+    ? `WAITING FOR ANDROID APP · :9000`
+    : `NO SIGNAL · ${st.connection.v4l2Device}`;
+
+  if (st.telemetry.phone && st.telemetry.phone.connected) {
+    const p = st.telemetry.phone;
+    androidIngestInfo.textContent = `${p.activeLens || 'main'} · ${p.batteryPercent}% · ${p.thermalStatus || 'nominal'}`;
+  } else {
+    androidIngestInfo.textContent = 'TCP :9000 · WS :8090 (auto-switches on connect)';
+  }
 
   if (active) {
     streamBtnLabel.textContent = 'Stop';
@@ -409,6 +424,7 @@ chkAutoDetect.addEventListener('change', () => {
 
 function syncModeUI(mode) {
   wifiGroup.classList.toggle('hidden', mode !== 'wifi');
+  androidGroup.classList.toggle('hidden', mode !== 'android');
   streamUrlGroup.classList.toggle('hidden', mode !== 'rtsp' && mode !== 'srt');
 }
 
