@@ -29,24 +29,56 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Ensure Gradle wrapper and build Debug APK
+      - name: Prepare Release Keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_PATH="${{ runner.temp }}/release.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            echo "RELEASE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            PASS="phonecam-release-key"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storepass "$PASS" \
+              -alias phonecam \
+              -keypass "$PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -dname "CN=PhoneCam, O=PhoneCam, C=US"
+            echo "RELEASE_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "RELEASE_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=phonecam" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Ensure Gradle wrapper and build Release APK
         working-directory: android
         run: |
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
             gradle wrapper --gradle-version 8.10.2
           fi
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Upload APK artifact
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: phonecam-android-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: phonecam-android-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
 
-      - name: Publish APK to GitHub Release
+      - name: Publish Release APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: android/app/build/outputs/apk/debug/*.apk
+          files: android/app/build/outputs/apk/release/*.apk
           generate_release_notes: true

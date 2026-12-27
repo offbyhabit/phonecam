@@ -69,12 +69,12 @@ Ensure your phone and Linux PC are on the same Wi-Fi network (`192.168.0.x`):
 
 ## Installing the Android Companion APK
 
-Download the latest debug APK from the repository's **GitHub Releases** page (built automatically by `.github/workflows/android-apk.yml` on tagged releases):
+Download the latest signed release APK from the repository's **GitHub Releases** page (built automatically by `.github/workflows/android-apk.yml` on tagged releases):
 
-1. Open **Releases** on GitHub and download `app-debug.apk`.
+1. Open **Releases** on GitHub and download `app-release.apk`.
 2. Install via ADB (or tap the APK on your phone):
    ```bash
-   adb install -r app-debug.apk
+   adb install -r app-release.apk
    ```
 3. Launch **PhoneCam**, grant Camera permission, select **USB** or **WiFi** (enter your Linux host IP, e.g. `192.168.0.7`), and tap **Start Stream**.
 
