@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -604,8 +605,9 @@ fun MainScreen(
         ) {
             LiquidGlassContainer(
                 shape = RoundedCornerShape(999.dp),
-                fillAlpha = 0.28f,
-                modifier = Modifier.clickable(onClick = { hudVisible = true })
+                modifier = Modifier
+                    .alpha(0.70f)
+                    .clickable(onClick = { hudVisible = true })
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
