@@ -210,6 +210,9 @@ func StartPersistentTCPServer(ctx context.Context, listenAddr string, onStream f
 }
 
 func handleTCPClient(ctx context.Context, conn net.Conn, onStream func(src *AndroidStreamSource)) {
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
 	remote := conn.RemoteAddr().String()
 	log.Printf("[tcp-ingest] Android video stream connected from %s", remote)
 

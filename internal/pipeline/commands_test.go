@@ -81,6 +81,21 @@ func TestBuildPipelinePlanRTSPAndFilterGraph(t *testing.T) {
 	}
 }
 
+func TestBuildAndroidLowLatencyFlags(t *testing.T) {
+	cfg := config.Default()
+	st := state.NewStore("/dev/video10", 1920, 1080, 30, 5000, false).Snapshot()
+	aiStage := NewModularBackgroundStage(cfg.AIWorkerSocket, cfg.BackgroundsDir)
+
+	plan := BuildAndroidPlan(cfg, st, aiStage, true, "h264")
+	wantInputPrefix := "-flags low_delay -probesize 32 -analyzeduration 0 -avioflags direct"
+	if !strings.Contains(plan.Filter.Shell, wantInputPrefix) {
+		t.Fatalf("expected low-latency input flags %q in %s", wantInputPrefix, plan.Filter.Shell)
+	}
+	if strings.Count(plan.Filter.Shell, "-flush_packets 1") != 2 {
+		t.Fatalf("expected -flush_packets 1 on both outputs in %s", plan.Filter.Shell)
+	}
+}
+
 func TestFFmpegExecutesGeneratedFilterGraphInDemoMode(t *testing.T) {
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {

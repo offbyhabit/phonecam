@@ -202,8 +202,8 @@ class VideoStreamPipeline(
     ): Pair<Triple<MediaCodec, Surface, EncoderSpec>?, String?> {
         val candidates = listOf(
             EncoderSpec(preset.width, preset.height, preset.fps, preset.bitrateBps, codec, true),
-            EncoderSpec(1920, 1080, 30, 10_000_000, VideoCodec.H264, false),
-            EncoderSpec(1280, 720, 30, 6_000_000, VideoCodec.H264, false)
+            EncoderSpec(1920, 1080, 30, 5_000_000, VideoCodec.H264, false),
+            EncoderSpec(1280, 720, 30, 3_000_000, VideoCodec.H264, false)
         )
 
         var lastError: String? = null
@@ -218,6 +218,9 @@ class VideoStreamPipeline(
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                     if (spec.includeBitrateMode) {
                         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            setInteger(MediaFormat.KEY_LATENCY, 0)
+                        }
                     }
                 }
 

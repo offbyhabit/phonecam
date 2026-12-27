@@ -28,7 +28,7 @@ enum class VideoCodec(val label: String, val mimeType: String) {
 
 enum class ResolutionPreset(val label: String, val width: Int, val height: Int, val fps: Int, val bitrateBps: Int) {
     FHD_60("1080p60", 1920, 1080, 60, 16_000_000),
-    FHD_30("1080p30", 1920, 1080, 30, 10_000_000),
+    FHD_30("1080p30", 1920, 1080, 30, 5_000_000),
     UHD_30("4K30", 3840, 2160, 30, 28_000_000)
 }
 

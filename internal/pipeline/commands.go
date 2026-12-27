@@ -249,29 +249,15 @@ func BuildAndroidPlan(cfg config.Config, st state.CameraState, aiStage Backgroun
 	ffmpegArgs := []string{
 		"-hide_banner", "-loglevel", "warning",
 		"-flags", "low_delay",
-		"-probesize", "65536",
-		"-analyzeduration", "200000",
+		"-probesize", "32",
+		"-analyzeduration", "0",
+		"-avioflags", "direct",
 		"-framerate", fmt.Sprintf("%d", minInt(st.Telemetry.TargetFPS, 30)),
 		"-f", codec, "-i", "pipe:0",
 	}
 	ffmpegArgs = append(ffmpegArgs, extraInputs...)
 	ffmpegArgs = append(ffmpegArgs, "-filter_complex", filterGraph)
-	if writeV4L2 {
-		ffmpegArgs = append(ffmpegArgs,
-			"-map", "[out_v4l2]",
-			"-f", "v4l2",
-			"-pix_fmt", "yuv420p",
-			st.Connection.V4L2Device,
-		)
-	}
-	ffmpegArgs = append(ffmpegArgs,
-		"-map", "[out_preview]",
-		"-strict", "unofficial",
-		"-f", "image2pipe",
-		"-vcodec", "mjpeg",
-		"-q:v", "5",
-		"pipe:1",
-	)
+	ffmpegArgs = appendFFmpegOutputs(ffmpegArgs, writeV4L2, st.Connection.V4L2Device)
 	plan.Filter = CommandSpec{
 		Binary: cfg.FFmpegBin,
 		Args:   ffmpegArgs,
@@ -322,8 +308,9 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 	case state.ModeAndroid:
 		inputArgs = []string{
 			"-flags", "low_delay",
-			"-probesize", "65536",
-			"-analyzeduration", "200000",
+			"-probesize", "32",
+			"-analyzeduration", "0",
+			"-avioflags", "direct",
 			"-framerate", fmt.Sprintf("%d", minInt(st.Telemetry.TargetFPS, 30)),
 			"-f", "h264",
 			"-i", "pipe:0",
@@ -342,25 +329,7 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 	ffmpegArgs := append([]string{"-hide_banner", "-loglevel", "warning"}, inputArgs...)
 	ffmpegArgs = append(ffmpegArgs, extraInputs...)
 	ffmpegArgs = append(ffmpegArgs, "-filter_complex", filterGraph)
-
-	if writeV4L2 {
-		ffmpegArgs = append(ffmpegArgs,
-			"-map", "[out_v4l2]",
-			"-f", "v4l2",
-			"-pix_fmt", "yuv420p",
-			st.Connection.V4L2Device,
-		)
-	}
-
-	// Low-latency MJPEG preview stream written to stdout pipe for the Go web server.
-	ffmpegArgs = append(ffmpegArgs,
-		"-map", "[out_preview]",
-		"-strict", "unofficial",
-		"-f", "image2pipe",
-		"-vcodec", "mjpeg",
-		"-q:v", "5",
-		"pipe:1",
-	)
+	ffmpegArgs = appendFFmpegOutputs(ffmpegArgs, writeV4L2, st.Connection.V4L2Device)
 
 	plan.Filter = CommandSpec{
 		Binary: cfg.FFmpegBin,
@@ -368,6 +337,29 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 		Shell:  formatShell(cfg.FFmpegBin, ffmpegArgs),
 	}
 	return plan
+}
+
+func appendFFmpegOutputs(args []string, writeV4L2 bool, v4l2Device string) []string {
+	if writeV4L2 {
+		args = append(args,
+			"-map", "[out_v4l2]",
+			"-f", "v4l2",
+			"-pix_fmt", "yuv420p",
+			"-flush_packets", "1",
+			v4l2Device,
+		)
+	}
+
+	// Low-latency MJPEG preview stream written to stdout pipe for the Go web server.
+	return append(args,
+		"-map", "[out_preview]",
+		"-strict", "unofficial",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"-q:v", "5",
+		"-flush_packets", "1",
+		"pipe:1",
+	)
 }
 
 func buildLUTFilter(lut state.ColorLUT) string {
