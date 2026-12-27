@@ -46,6 +46,8 @@ const btnApplyConn = document.getElementById('btnApplyConn');
 const probeV4L2 = document.getElementById('probeV4L2');
 const probeScrcpy = document.getElementById('probeScrcpy');
 const probeFFmpeg = document.getElementById('probeFFmpeg');
+const chkAutoDetect = document.getElementById('chkAutoDetect');
+const discoveredList = document.getElementById('discoveredList');
 
 // Image sliders (lg-slider custom elements)
 const sliders = {
@@ -192,8 +194,11 @@ function connectWS() {
         if (msg.data.state) applyState(msg.data.state);
         if (msg.data.probe) applyProbe(msg.data.probe);
         if (msg.data.plan) applyPlan(msg.data.plan);
+        if (msg.data.discoveredDevices) renderDiscoveredDevices(msg.data.discoveredDevices);
       } else if (msg.type === 'state' && msg.data) {
         applyState(msg.data);
+      } else if (msg.type === 'discovered_devices') {
+        renderDiscoveredDevices(msg.data || []);
       } else if (msg.type === 'probe' && msg.data) {
         if (msg.data.probe) applyProbe(msg.data.probe);
         if (msg.data.plan) applyPlan(msg.data.plan);
@@ -333,6 +338,75 @@ async function loadBackgrounds() {
   }
 }
 
+let cachedDiscovered = [];
+
+function renderDiscoveredDevices(devices) {
+  cachedDiscovered = Array.isArray(devices) ? devices : [];
+  if (!chkAutoDetect.checked) {
+    discoveredList.innerHTML = '<span class="discovered-empty">Auto-Detect paused</span>';
+    return;
+  }
+  if (!cachedDiscovered.length) {
+    discoveredList.innerHTML = '<span class="discovered-empty">Listening for Android beacons on LAN…</span>';
+    return;
+  }
+  discoveredList.innerHTML = '';
+  for (const dev of cachedDiscovered) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'discovered-item';
+    btn.innerHTML = `<span class="dot"></span><span>${escapeHtml(dev.device)} · ${escapeHtml(dev.ip)}</span>`;
+    btn.addEventListener('click', () => {
+      selectedMode = 'wifi';
+      modeSegmented.value = 'wifi';
+      syncModeUI('wifi');
+      inputWifiIp.value = dev.ip;
+      sendWS('set_connection', {
+        mode: 'wifi',
+        wifiIp: dev.ip,
+        wifiPort: parseInt(inputWifiPort.value, 10) || 5555,
+        cameraFacing: selectFacing.value,
+        autoStart: true,
+      });
+      notify(`Connecting to ${dev.device} (${dev.ip})`, 'check');
+      requestAnimationFrame(syncWebGLLenses);
+    });
+    discoveredList.appendChild(btn);
+  }
+  requestAnimationFrame(syncWebGLLenses);
+}
+
+async function loadDiscovered() {
+  try {
+    const res = await fetch('/api/discover');
+    const data = await res.json();
+    if (Array.isArray(data.devices)) {
+      renderDiscoveredDevices(data.devices);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+}
+
+chkAutoDetect.addEventListener('change', () => {
+  if (chkAutoDetect.checked) {
+    loadDiscovered();
+  } else {
+    renderDiscoveredDevices(cachedDiscovered);
+  }
+  requestAnimationFrame(syncWebGLLenses);
+});
+
 function syncModeUI(mode) {
   wifiGroup.classList.toggle('hidden', mode !== 'wifi');
   streamUrlGroup.classList.toggle('hidden', mode !== 'rtsp' && mode !== 'srt');
@@ -448,6 +522,7 @@ selectCustomBg.addEventListener('change', () => {
 });
 
 loadBackgrounds();
+loadDiscovered();
 refreshCliInspector();
 connectWS();
 requestAnimationFrame(syncWebGLLenses);

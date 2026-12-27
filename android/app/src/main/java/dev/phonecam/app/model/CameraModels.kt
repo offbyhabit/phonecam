@@ -66,3 +66,11 @@ data class LensCandidate(
     val cameraId: String,
     val focalLengthMm: Float
 )
+
+data class DiscoveredHost(
+    val host: String,
+    val ip: String,
+    val wsPort: Int = 8090,
+    val ingestPort: Int = 9000,
+    val lastSeenMs: Long = System.currentTimeMillis()
+)

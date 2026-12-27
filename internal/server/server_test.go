@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"phonecam/internal/config"
+	"phonecam/internal/discovery"
 	"phonecam/internal/pipeline"
 	"phonecam/internal/state"
 	"phonecam/web"
@@ -23,8 +24,9 @@ func TestHTTPAndWSControlFlow(t *testing.T) {
 	aiStage := pipeline.NewModularBackgroundStage(cfg.AIWorkerSocket, cfg.BackgroundsDir)
 	preview := pipeline.NewPreviewHub()
 	mgr := pipeline.NewManager(cfg, store, aiStage, preview)
+	disc := discovery.NewService(9001, 8090, 9000)
 
-	srv := New(t.Context(), cfg, store, mgr, preview, web.Assets)
+	srv := New(t.Context(), cfg, store, mgr, preview, disc, web.Assets)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

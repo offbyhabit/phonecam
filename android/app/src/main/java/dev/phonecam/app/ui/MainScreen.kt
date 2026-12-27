@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import dev.phonecam.app.model.DiscoveredHost
 import dev.phonecam.app.model.LensCandidate
 import dev.phonecam.app.model.LensType
 import dev.phonecam.app.model.PhoneTelemetry
@@ -92,6 +93,9 @@ fun MainScreen(
     wsConnected: Boolean,
     errorMessage: String?,
     debugLogs: List<String>,
+    discoveredHosts: List<DiscoveredHost>,
+    isScanningLan: Boolean,
+    vpnActive: Boolean,
     transport: TransportMode,
     hostIp: String,
     activeLens: LensType,
@@ -104,6 +108,8 @@ fun MainScreen(
     onPreviewSurfaceChanged: (Surface?) -> Unit,
     onTransportChange: (TransportMode) -> Unit,
     onHostIpChange: (String) -> Unit,
+    onSelectDiscoveredHost: (DiscoveredHost) -> Unit,
+    onToggleLanScan: () -> Unit,
     onLensChange: (LensType) -> Unit,
     onResolutionChange: (ResolutionPreset) -> Unit,
     onCodecChange: (VideoCodec) -> Unit,
@@ -287,41 +293,113 @@ fun MainScreen(
                         }
 
                         if (transport == TransportMode.WIFI) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color.Black.copy(alpha = 0.28f))
-                                    .border(0.75.dp, SpecularRimBrush, RoundedCornerShape(14.dp))
-                                    .padding(horizontal = 14.dp, vertical = 11.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth()
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color.Black.copy(alpha = 0.28f))
+                                        .border(0.75.dp, SpecularRimBrush, RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
                                 ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "HOST IP",
+                                            color = TextMuted,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            letterSpacing = 1.sp
+                                        )
+                                        BasicTextField(
+                                            value = hostIp,
+                                            onValueChange = onHostIpChange,
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                            textStyle = TextStyle(
+                                                color = TextPrimary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 13.sp
+                                            ),
+                                            cursorBrush = SolidColor(TextPrimary),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(start = 12.dp)
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(
+                                                    if (isScanningLan) Color.White.copy(alpha = 0.20f)
+                                                    else Color.White.copy(alpha = 0.10f)
+                                                )
+                                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                                                .clickable { onToggleLanScan() }
+                                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isScanningLan) "Scanning" else "Auto-Detect",
+                                                color = TextPrimary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (vpnActive) {
                                     Text(
-                                        text = "HOST IP",
-                                        color = TextMuted,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 1.sp
+                                        text = "VPN active · local LAN UDP broadcasts may be blocked",
+                                        color = SemAmber,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp
                                     )
-                                    BasicTextField(
-                                        value = hostIp,
-                                        onValueChange = onHostIpChange,
-                                        singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                        textStyle = TextStyle(
-                                            color = TextPrimary,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 13.sp
-                                        ),
-                                        cursorBrush = SolidColor(TextPrimary),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(start = 14.dp)
-                                    )
+                                }
+
+                                if (discoveredHosts.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        discoveredHosts.forEach { host ->
+                                            val isSelected = host.ip == hostIp
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(
+                                                        if (isSelected) Color.White.copy(alpha = 0.14f)
+                                                        else Color.Black.copy(alpha = 0.22f)
+                                                    )
+                                                    .border(
+                                                        0.5.dp,
+                                                        if (isSelected) Color.White.copy(alpha = 0.34f)
+                                                        else Color.White.copy(alpha = 0.12f),
+                                                        RoundedCornerShape(12.dp)
+                                                    )
+                                                    .clickable { onSelectDiscoveredHost(host) }
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(SemGreen)
+                                                )
+                                                Text(
+                                                    text = "${host.host} · ${host.ip}",
+                                                    color = TextPrimary,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         } else {

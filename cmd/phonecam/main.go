@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"phonecam/internal/config"
+	"phonecam/internal/discovery"
 	"phonecam/internal/pipeline"
 	"phonecam/internal/server"
 	"phonecam/internal/state"
@@ -50,13 +53,20 @@ func main() {
 		log.Printf("android tcp ingest listener error: %v", err)
 	}
 
+	wsPort := parsePort(cfg.ListenAddr, 8090)
+	ingestPort := parsePort(cfg.IngestAddr, 9000)
+	discSvc := discovery.NewService(cfg.DiscoveryPort, wsPort, ingestPort)
+	if err := discSvc.Start(ctx); err != nil {
+		log.Printf("udp discovery listener error: %v", err)
+	}
+
 	if cfg.DemoMode {
 		if err := mgr.Start(ctx); err != nil {
 			log.Printf("demo pipeline start failed: %v", err)
 		}
 	}
 
-	srv := server.New(ctx, cfg, store, mgr, previewHub, web.Assets)
+	srv := server.New(ctx, cfg, store, mgr, previewHub, discSvc, web.Assets)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -75,4 +85,16 @@ func main() {
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server error: %v", err)
 	}
+}
+
+func parsePort(addr string, fallback int) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fallback
+	}
+	v, err := strconv.Atoi(p)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
 }

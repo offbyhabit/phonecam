@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"phonecam/internal/config"
+	"phonecam/internal/discovery"
 	"phonecam/internal/pipeline"
 	"phonecam/internal/state"
 	"phonecam/internal/ws"
@@ -37,29 +38,34 @@ type ServerMessage struct {
 
 // Server hosts the web UI, WebSocket control endpoint, REST inspection routes, and MJPEG preview.
 type Server struct {
-	cfg     config.Config
-	store   *state.Store
-	manager *pipeline.Manager
-	preview *pipeline.PreviewHub
-	webFS   fs.FS
-	appCtx  context.Context
+	cfg       config.Config
+	store     *state.Store
+	manager   *pipeline.Manager
+	preview   *pipeline.PreviewHub
+	discovery *discovery.Service
+	webFS     fs.FS
+	appCtx    context.Context
 
 	clientsMu sync.Mutex
 	clients   map[*ws.Conn]struct{}
 }
 
 // New creates a configured Server instance.
-func New(appCtx context.Context, cfg config.Config, store *state.Store, manager *pipeline.Manager, preview *pipeline.PreviewHub, webFS fs.FS) *Server {
+func New(appCtx context.Context, cfg config.Config, store *state.Store, manager *pipeline.Manager, preview *pipeline.PreviewHub, disc *discovery.Service, webFS fs.FS) *Server {
 	s := &Server{
-		cfg:     cfg,
-		store:   store,
-		manager: manager,
-		preview: preview,
-		webFS:   webFS,
-		appCtx:  appCtx,
-		clients: make(map[*ws.Conn]struct{}),
+		cfg:       cfg,
+		store:     store,
+		manager:   manager,
+		preview:   preview,
+		discovery: disc,
+		webFS:     webFS,
+		appCtx:    appCtx,
+		clients:   make(map[*ws.Conn]struct{}),
 	}
 	go s.broadcastLoop()
+	if disc != nil {
+		go s.discoveryBroadcastLoop()
+	}
 	return s
 }
 
@@ -73,10 +79,31 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/probe", s.handleProbe)
 	mux.HandleFunc("/api/commands", s.handleCommands)
 	mux.HandleFunc("/api/backgrounds", s.handleBackgrounds)
+	mux.HandleFunc("/api/discover", s.handleDiscover)
 
 	fileServer := http.FileServer(http.FS(s.webFS))
 	mux.Handle("/", fileServer)
 	return mux
+}
+
+func (s *Server) discoveryBroadcastLoop() {
+	sub := s.discovery.Subscribe()
+	defer s.discovery.Unsubscribe(sub)
+
+	for {
+		select {
+		case <-s.appCtx.Done():
+			return
+		case devices, ok := <-sub:
+			if !ok {
+				return
+			}
+			s.broadcast(ServerMessage{
+				Type: "discovered_devices",
+				Data: devices,
+			})
+		}
+	}
 }
 
 func (s *Server) broadcastLoop() {
@@ -144,12 +171,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Push initial snapshot + system probe before subscribing to broadcasts
 	// so "init" is guaranteed to be the first message the client receives.
+	var discovered []discovery.DiscoveredDevice
+	if s.discovery != nil {
+		discovered = s.discovery.Devices()
+	}
 	_ = s.sendJSON(conn, ServerMessage{
 		Type: "init",
 		Data: map[string]any{
-			"state": s.store.Snapshot(),
-			"probe": probe,
-			"plan":  plan,
+			"state":             s.store.Snapshot(),
+			"probe":             probe,
+			"plan":              plan,
+			"discoveredDevices": discovered,
 		},
 	})
 
@@ -502,6 +534,19 @@ func (s *Server) handleBackgrounds(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": presets})
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, _ *http.Request) {
+	if s.discovery == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"devices": []discovery.DiscoveredDevice{},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"host":    s.discovery.CurrentHostBeacon(),
+		"devices": s.discovery.Devices(),
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

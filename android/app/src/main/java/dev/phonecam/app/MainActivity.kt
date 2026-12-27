@@ -19,6 +19,7 @@ import androidx.lifecycle.lifecycleScope
 import dev.phonecam.app.camera.LensDiscovery
 import dev.phonecam.app.camera.VideoStreamPipeline
 import dev.phonecam.app.model.CameraControls
+import dev.phonecam.app.model.DiscoveredHost
 import dev.phonecam.app.model.LensCandidate
 import dev.phonecam.app.model.LensType
 import dev.phonecam.app.model.PhoneTelemetry
@@ -27,6 +28,7 @@ import dev.phonecam.app.model.StreamState
 import dev.phonecam.app.model.TransportMode
 import dev.phonecam.app.model.VideoCodec
 import dev.phonecam.app.network.ControlWebSocketClient
+import dev.phonecam.app.network.LanDiscoveryClient
 import dev.phonecam.app.prefs.SettingsRepository
 import dev.phonecam.app.telemetry.DeviceMonitor
 import dev.phonecam.app.ui.MainScreen
@@ -44,12 +46,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var deviceMonitor: DeviceMonitor
     private lateinit var pipeline: VideoStreamPipeline
     private lateinit var wsClient: ControlWebSocketClient
+    private lateinit var lanDiscovery: LanDiscoveryClient
 
     private var hasPermission by mutableStateOf(false)
     private var streamState by mutableStateOf(StreamState.IDLE)
     private var wsConnected by mutableStateOf(false)
     private var errorMessage by mutableStateOf<String?>(null)
     private val debugLogs = mutableStateListOf<String>()
+    private var discoveredHosts by mutableStateOf<List<DiscoveredHost>>(emptyList())
+    private var isScanningLan by mutableStateOf(false)
+    private var vpnActive by mutableStateOf(false)
 
     private var transport by mutableStateOf(TransportMode.USB)
     private var hostIp by mutableStateOf("192.168.0.7")
@@ -166,6 +172,27 @@ class MainActivity : ComponentActivity() {
 
         wsClient.connect(prefs.effectiveHost(), prefs.wsPort)
 
+        lanDiscovery = LanDiscoveryClient(
+            context = applicationContext,
+            onHostsChanged = { list ->
+                runOnUiThread {
+                    discoveredHosts = list
+                }
+            },
+            onVpnChanged = { active ->
+                runOnUiThread {
+                    vpnActive = active
+                }
+            },
+            onLog = { msg -> appendLog(msg) }
+        )
+        if (transport == TransportMode.WIFI) {
+            isScanningLan = true
+            lanDiscovery.startScanning(broadcastPresence = true)
+        } else {
+            vpnActive = lanDiscovery.isVpnActive()
+        }
+
         lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
                 val battery = deviceMonitor.readBatteryPercent()
@@ -196,6 +223,9 @@ class MainActivity : ComponentActivity() {
                 wsConnected = wsConnected,
                 errorMessage = errorMessage,
                 debugLogs = debugLogs,
+                discoveredHosts = discoveredHosts,
+                isScanningLan = isScanningLan,
+                vpnActive = vpnActive,
                 transport = transport,
                 hostIp = hostIp,
                 activeLens = activeLens,
@@ -213,6 +243,13 @@ class MainActivity : ComponentActivity() {
                     prefs.transportMode = next
                     errorMessage = null
                     appendLog("Transport -> ${next.label} (${prefs.effectiveHost()})")
+                    if (next == TransportMode.WIFI) {
+                        isScanningLan = true
+                        lanDiscovery.startScanning(broadcastPresence = true)
+                    } else {
+                        isScanningLan = false
+                        lanDiscovery.stopScanning()
+                    }
                     wsClient.connect(prefs.effectiveHost(), prefs.wsPort)
                     if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
                         restartStream()
@@ -221,6 +258,30 @@ class MainActivity : ComponentActivity() {
                 onHostIpChange = { ip ->
                     hostIp = ip
                     prefs.hostIp = ip
+                },
+                onSelectDiscoveredHost = { host ->
+                    hostIp = host.ip
+                    prefs.hostIp = host.ip
+                    prefs.wsPort = host.wsPort
+                    prefs.streamPort = host.ingestPort
+                    errorMessage = null
+                    appendLog("Selected host ${host.host} (${host.ip})")
+                    wsClient.connect(host.ip, host.wsPort)
+                    if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
+                        restartStream()
+                    } else {
+                        startStream()
+                    }
+                },
+                onToggleLanScan = {
+                    if (isScanningLan) {
+                        isScanningLan = false
+                        lanDiscovery.stopScanning()
+                        appendLog("LAN scan stopped")
+                    } else {
+                        isScanningLan = true
+                        lanDiscovery.startScanning(broadcastPresence = transport == TransportMode.WIFI)
+                    }
                 },
                 onLensChange = { lens ->
                     switchLens(lens)
@@ -374,6 +435,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         runCatching { pipeline.stop() }
+        runCatching { lanDiscovery.destroy() }
         runCatching { wsClient.destroy() }
     }
 }

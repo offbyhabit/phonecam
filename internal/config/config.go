@@ -9,6 +9,7 @@ import (
 type Config struct {
 	ListenAddr     string
 	IngestAddr     string
+	DiscoveryPort  int
 	V4L2Device     string
 	ScrcpyBin      string
 	ADBBin         string
@@ -29,6 +30,7 @@ func Default() Config {
 	return Config{
 		ListenAddr:     envOr("PHONECAM_ADDR", ":8090"),
 		IngestAddr:     envOr("PHONECAM_INGEST_ADDR", ":9000"),
+		DiscoveryPort:  9001,
 		V4L2Device:     envOr("PHONECAM_V4L2_DEVICE", "/dev/video10"),
 		ScrcpyBin:      envOr("PHONECAM_SCRCPY_BIN", "scrcpy"),
 		ADBBin:         envOr("PHONECAM_ADB_BIN", "adb"),
@@ -50,6 +52,7 @@ func ParseFlags() Config {
 	cfg := Default()
 	flag.StringVar(&cfg.ListenAddr, "addr", cfg.ListenAddr, "HTTP and WebSocket listen address")
 	flag.StringVar(&cfg.IngestAddr, "ingest-addr", cfg.IngestAddr, "TCP listen address for Android companion raw H.264 stream")
+	flag.IntVar(&cfg.DiscoveryPort, "discovery-port", cfg.DiscoveryPort, "UDP port for zero-config LAN discovery")
 	flag.StringVar(&cfg.V4L2Device, "device", cfg.V4L2Device, "Target v4l2loopback video device path")
 	flag.StringVar(&cfg.ScrcpyBin, "scrcpy", cfg.ScrcpyBin, "Path to scrcpy binary")
 	flag.StringVar(&cfg.ADBBin, "adb", cfg.ADBBin, "Path to adb binary")
