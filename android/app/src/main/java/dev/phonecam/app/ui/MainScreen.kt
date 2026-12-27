@@ -7,9 +7,16 @@ import android.os.Build
 import android.view.Surface
 import android.view.TextureView
 import kotlin.math.max
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -21,6 +28,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -44,10 +52,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -122,6 +134,7 @@ fun MainScreen(
 ) {
     val isLive = streamState == StreamState.LIVE || streamState == StreamState.CONNECTING
     var showLogPanel by remember { mutableStateOf(false) }
+    var hudVisible by remember { mutableStateOf(true) }
 
     Box(
         modifier = Modifier
@@ -160,6 +173,18 @@ fun MainScreen(
             )
         }
 
+        // Tap anywhere on the preview when HUD is hidden to restore controls immediately
+        if (!hudVisible) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { hudVisible = true }
+            )
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -169,54 +194,66 @@ fun MainScreen(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // Top floating Liquid Glass telemetry pill + toggleable mini debug log
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            AnimatedVisibility(
+                visible = hudVisible,
+                enter = fadeIn() + slideInVertically { -it / 2 },
+                exit = fadeOut() + slideOutVertically { -it / 2 }
             ) {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    StatusPill(
-                        state = streamState,
-                        wsConnected = wsConnected,
-                        errorMessage = errorMessage,
-                        transport = transport,
-                        fps = telemetry.actualFps,
-                        bitrateMbps = telemetry.actualBitrateMbps,
-                        batteryPercent = telemetry.batteryPercent,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-
-                    LiquidGlassContainer(
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier
-                            .padding(start = 8.dp)
-                            .clickable { showLogPanel = !showLogPanel }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = if (showLogPanel) "HIDE" else "LOG",
-                            color = TextPrimary,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        StatusPill(
+                            state = streamState,
+                            wsConnected = wsConnected,
+                            errorMessage = errorMessage,
+                            transport = transport,
+                            fps = telemetry.actualFps,
+                            bitrateMbps = telemetry.actualBitrateMbps,
+                            batteryPercent = telemetry.batteryPercent,
+                            onHideHud = { hudVisible = false },
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                    }
-                }
 
-                if (showLogPanel) {
-                    MiniDebugLogPanel(logs = debugLogs)
+                        LiquidGlassContainer(
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .padding(start = 8.dp)
+                                .clickable { showLogPanel = !showLogPanel }
+                        ) {
+                            Text(
+                                text = if (showLogPanel) "HIDE" else "LOG",
+                                color = TextPrimary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+
+                    if (showLogPanel) {
+                        MiniDebugLogPanel(logs = debugLogs)
+                    }
                 }
             }
 
             // Bottom floating Liquid Glass dock
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            AnimatedVisibility(
+                visible = hudVisible,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 }
             ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                 if (!hasCameraPermission) {
                     LiquidGlassContainer(
                         shape = RoundedCornerShape(20.dp),
@@ -554,6 +591,44 @@ fun MainScreen(
                 }
             }
         }
+        }
+
+        AnimatedVisibility(
+            visible = !hudVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(end = 16.dp, bottom = 16.dp)
+        ) {
+            LiquidGlassContainer(
+                shape = RoundedCornerShape(999.dp),
+                fillAlpha = 0.28f,
+                modifier = Modifier.clickable(onClick = { hudVisible = true })
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isLive) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(SemRed)
+                        )
+                    }
+                    Text(
+                        text = "Show HUD",
+                        color = TextPrimary.copy(alpha = 0.80f),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -809,6 +884,7 @@ private fun StatusPill(
     fps: Float,
     bitrateMbps: Float,
     batteryPercent: Int,
+    onHideHud: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val dotColor = when {
@@ -821,7 +897,7 @@ private fun StatusPill(
 
     LiquidGlassContainer(shape = RoundedCornerShape(999.dp), modifier = modifier) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+            modifier = Modifier.padding(start = 14.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -857,6 +933,39 @@ private fun StatusPill(
                 PillSep()
                 PillText("$batteryPercent%")
             }
+            PillSep()
+            HideHudIconButton(onClick = onHideHud)
+        }
+    }
+}
+
+@Composable
+private fun HideHudIconButton(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(22.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.08f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(13.dp)) {
+            val w = size.width
+            val h = size.height
+            val eyePath = Path().apply {
+                moveTo(0.8f, h / 2f)
+                cubicTo(w * 0.28f, h * 0.14f, w * 0.72f, h * 0.14f, w - 0.8f, h / 2f)
+                cubicTo(w * 0.72f, h * 0.86f, w * 0.28f, h * 0.86f, 0.8f, h / 2f)
+            }
+            drawPath(eyePath, color = TextPrimary, style = Stroke(width = 1.3f, cap = StrokeCap.Round))
+            drawCircle(color = TextPrimary, radius = w * 0.13f, center = Offset(w / 2f, h / 2f))
+            drawLine(
+                color = TextPrimary,
+                start = Offset(w * 0.15f, h * 0.85f),
+                end = Offset(w * 0.85f, h * 0.15f),
+                strokeWidth = 1.4f,
+                cap = StrokeCap.Round
+            )
         }
     }
 }
