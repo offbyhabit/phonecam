@@ -119,8 +119,9 @@ fun MainScreen(
             .fillMaxSize()
             .background(Obsidian)
     ) {
-        // Full-screen live Camera2 preview when streaming and OLED dim is off
-        if (hasCameraPermission && isLive && !dimScreen) {
+        // Keep TextureView mounted when camera permission is granted so SurfaceTexture is ready
+        // before Start Stream is pressed, avoiding Camera2 reopen races.
+        if (hasCameraPermission) {
             LiveCameraPreview(
                 bufferWidth = resolution.width,
                 bufferHeight = resolution.height,
@@ -135,6 +136,11 @@ fun MainScreen(
         }
 
         if (!isLive || dimScreen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Obsidian)
+            )
             ViewfinderIdleBackdrop(
                 dimmed = dimScreen,
                 lensLabel = activeLens.label,
@@ -545,6 +551,11 @@ private fun LiveCameraPreview(
 
     AndroidView(
         modifier = modifier,
+        update = { tv ->
+            runCatching {
+                tv.surfaceTexture?.setDefaultBufferSize(bufferWidth, bufferHeight)
+            }
+        },
         factory = { context ->
             TextureView(context).apply {
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {

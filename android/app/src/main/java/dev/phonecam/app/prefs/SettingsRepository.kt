@@ -10,7 +10,7 @@ class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("phonecam_prefs", Context.MODE_PRIVATE)
 
     var hostIp: String
-        get() = prefs.getString(KEY_HOST_IP, "192.168.1.100") ?: "192.168.1.100"
+        get() = prefs.getString(KEY_HOST_IP, "192.168.0.7") ?: "192.168.0.7"
         set(value) = prefs.edit().putString(KEY_HOST_IP, value.trim()).apply()
 
     var streamPort: Int

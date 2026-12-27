@@ -28,7 +28,6 @@ import dev.phonecam.app.model.TransportMode
 import dev.phonecam.app.model.VideoCodec
 import dev.phonecam.app.network.ControlWebSocketClient
 import dev.phonecam.app.prefs.SettingsRepository
-import dev.phonecam.app.service.CameraStreamService
 import dev.phonecam.app.telemetry.DeviceMonitor
 import dev.phonecam.app.ui.MainScreen
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +52,7 @@ class MainActivity : ComponentActivity() {
     private val debugLogs = mutableStateListOf<String>()
 
     private var transport by mutableStateOf(TransportMode.USB)
-    private var hostIp by mutableStateOf("192.168.1.100")
+    private var hostIp by mutableStateOf("192.168.0.7")
     private var activeLens by mutableStateOf(LensType.REAR_MAIN)
     private var availableLenses by mutableStateOf<Map<LensType, LensCandidate>>(emptyMap())
     private var resolution by mutableStateOf(ResolutionPreset.FHD_30)
@@ -61,6 +60,7 @@ class MainActivity : ComponentActivity() {
     private var dimScreen by mutableStateOf(false)
     private var controls by mutableStateOf(CameraControls())
     private var telemetry by mutableStateOf(PhoneTelemetry())
+    @Volatile
     private var previewSurface: Surface? = null
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -109,6 +109,7 @@ class MainActivity : ComponentActivity() {
         }
 
         pipeline = VideoStreamPipeline(
+            context = applicationContext,
             cameraManager = cameraManager,
             onStats = { fps, mbps ->
                 runOnUiThread {
@@ -151,7 +152,9 @@ class MainActivity : ComponentActivity() {
             onControlsUpdate = { nextControls ->
                 runOnUiThread {
                     controls = nextControls
-                    pipeline.updateControls(nextControls, resolution.fps)
+                    if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
+                        pipeline.updateControls(nextControls, resolution.fps)
+                    }
                 }
             },
             onLensSwitch = { nextLens ->
@@ -203,11 +206,7 @@ class MainActivity : ComponentActivity() {
                 dimScreen = dimScreen,
                 hasCameraPermission = hasPermission,
                 onPreviewSurfaceChanged = { surface ->
-                    val changed = previewSurface !== surface
                     previewSurface = surface
-                    if (changed && (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING)) {
-                        restartStream()
-                    }
                 },
                 onTransportChange = { next ->
                     transport = next
@@ -291,7 +290,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startStream() {
-        if (!hasPermission) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            hasPermission = false
             errorMessage = "ERR: camera denied"
             streamState = StreamState.ERROR
             appendLog("ERR: camera permission denied")
@@ -315,27 +315,49 @@ class MainActivity : ComponentActivity() {
 
         errorMessage = null
         streamState = StreamState.CONNECTING
-        CameraStreamService.start(this)
-        wsClient.connect(prefs.effectiveHost(), prefs.wsPort)
-        pipeline.start(
-            cameraId = candidate.cameraId,
-            preset = resolution,
-            codec = codec,
-            host = prefs.effectiveHost(),
-            port = prefs.streamPort,
-            controls = controls,
-            localPreviewSurface = if (dimScreen) null else previewSurface
-        )
+        val targetHost = prefs.effectiveHost()
+        val targetStreamPort = prefs.streamPort
+        val targetWsPort = prefs.wsPort
+        val selectedPreset = resolution
+        val selectedCodec = codec
+        val activeControls = controls
+        val surface = previewSurface
+
+        wsClient.connect(targetHost, targetWsPort)
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                pipeline.start(
+                    cameraId = candidate.cameraId,
+                    preset = selectedPreset,
+                    codec = selectedCodec,
+                    host = targetHost,
+                    port = targetStreamPort,
+                    controls = activeControls,
+                    localPreviewSurface = surface
+                )
+            } catch (t: Throwable) {
+                appendLog("ERR: startStream ${t.javaClass.simpleName}: ${t.message}")
+                runOnUiThread {
+                    errorMessage = "ERR: ${t.message?.take(28) ?: "stream failed"}"
+                    streamState = StreamState.ERROR
+                }
+            }
+        }
     }
 
     private fun restartStream() {
-        pipeline.stop()
-        startStream()
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { pipeline.stop() }
+            runOnUiThread {
+                startStream()
+            }
+        }
     }
 
     private fun stopStream() {
-        pipeline.stop()
-        CameraStreamService.stop(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { pipeline.stop() }
+        }
         streamState = StreamState.IDLE
         errorMessage = null
         appendLog("Stream stopped")
@@ -351,8 +373,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        pipeline.stop()
-        CameraStreamService.stop(this)
-        wsClient.destroy()
+        runCatching { pipeline.stop() }
+        runCatching { wsClient.destroy() }
     }
 }

@@ -166,12 +166,6 @@ class ControlWebSocketClient(
     }
 
     private fun applyBackendState(stateObj: JSONObject) {
-        stateObj.optJSONObject("connection")?.let { conn ->
-            if (conn.has("cameraFacing")) {
-                onLensSwitch(LensType.fromWire(conn.optString("cameraFacing")))
-            }
-        }
-
         stateObj.optJSONObject("adjustments")?.let { adj ->
             var next = latestControls
             if (adj.has("exposure")) {
