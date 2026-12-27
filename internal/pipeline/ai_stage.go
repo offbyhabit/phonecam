@@ -53,7 +53,7 @@ func (m *ModularBackgroundStage) workerSocketPresent() bool {
 
 func (m *ModularBackgroundStage) Describe() StageDescriptor {
 	alive := m.workerSocketPresent()
-	desc := "FFmpeg portrait bokeh & chroma/matte stage (ready for external ONNX/GStreamer segmentation worker)"
+	desc := "Lightweight FFmpeg boxblur & vignette bokeh stage (ready for external ONNX/GStreamer segmentation worker)"
 	backend := "ffmpeg-filter"
 	if alive {
 		backend = "onnx-worker"
@@ -74,22 +74,12 @@ func (m *ModularBackgroundStage) FilterGraph(inputPad, outputPad string, bg stat
 	case state.BGNone, "":
 		return nil, "", false
 
-	case state.BGSoftBlur, state.BGHeavyBlur:
-		sigma := 10
-		if bg.Mode == state.BGHeavyBlur {
-			sigma = 24
-		}
-		// Modular portrait-zone bokeh stage: splits stream, blurs background branch,
-		// and blends back with an elliptical foreground focus matte when no external
-		// AI segmentation worker is attached.
-		// An external ONNX/MediaPipe worker replaces the matte branch with a true alpha mask.
-		filter := fmt.Sprintf(
-			"[%s]split=2[bg_fg][bg_src];"+
-				"[bg_src]gblur=sigma=%d:steps=2[bg_blur];"+
-				"[bg_fg]format=yuva420p,vignette=angle=0.85:mode=backward[bg_masked];"+
-				"[bg_blur][bg_masked]overlay=0:0:shortest=1,format=yuv420p[%s]",
-			inputPad, sigma, outputPad,
-		)
+	case state.BGSoftBlur:
+		filter := fmt.Sprintf("[%s]boxblur=6:1[%s]", inputPad, outputPad)
+		return nil, filter, true
+
+	case state.BGHeavyBlur:
+		filter := fmt.Sprintf("[%s]boxblur=14:2,vignette=angle=0.40[%s]", inputPad, outputPad)
 		return nil, filter, true
 
 	case state.BGCustomImage:
@@ -106,13 +96,8 @@ func (m *ModularBackgroundStage) FilterGraph(inputPad, outputPad string, bg stat
 			)
 			return extra, filter, true
 		}
-		// Built-in procedural studio gradient background when no custom image file is selected.
-		filter := fmt.Sprintf(
-			"color=c=#121a2b:s=%dx%d:r=30[bg_proc];"+
-				"[%s]format=yuva420p,colorkey=0x00FF00:0.25:0.12[fg_keyed];"+
-				"[bg_proc][fg_keyed]overlay=0:0:shortest=1,format=yuv420p[%s]",
-			width, height, inputPad, outputPad,
-		)
+		// Lightweight studio slate bokeh fallback when no custom image file is selected.
+		filter := fmt.Sprintf("[%s]boxblur=10:1,colorbalance=bm=0.06:bh=0.08,vignette=angle=0.55[%s]", inputPad, outputPad)
 		return nil, filter, true
 
 	default:

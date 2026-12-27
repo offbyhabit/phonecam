@@ -1,12 +1,66 @@
 package pipeline
 
 import (
+	"context"
 	"fmt"
+	"math"
+	"os"
+	"os/exec"
 	"strings"
+	"sync"
+	"time"
 
 	"phonecam/internal/config"
 	"phonecam/internal/state"
 )
+
+var cudaCheckOnce sync.Map
+
+// SupportsCUDA reports whether the host exposes /dev/nvidia0 and FFmpeg supports CUDA hwaccel.
+func SupportsCUDA(ffmpegBin string) bool {
+	if ffmpegBin == "" {
+		return false
+	}
+	if v, ok := cudaCheckOnce.Load(ffmpegBin); ok {
+		return v.(bool)
+	}
+	supported := false
+	if _, err := os.Stat("/dev/nvidia0"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, ffmpegBin, "-hide_banner", "-hwaccels").CombinedOutput()
+		cancel()
+		if err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.TrimSpace(line) == "cuda" {
+					supported = true
+					break
+				}
+			}
+		}
+	}
+	cudaCheckOnce.Store(ffmpegBin, supported)
+	return supported
+}
+
+// HasActiveEffects reports whether any image adjustment, look, orientation, or background filter is active.
+func HasActiveEffects(st state.CameraState) bool {
+	adj := st.Adjustments
+	fx := st.Effects
+	if st.Background.Mode != state.BGNone && st.Background.Mode != "" {
+		return true
+	}
+	if fx.Rotation != 0 || fx.FlipH || (fx.ColorLUT != state.LUTNone && fx.ColorLUT != "") || fx.FilmGrain > 0.01 {
+		return true
+	}
+	return math.Abs(adj.Exposure) > 0.01 ||
+		math.Abs(adj.Brightness) > 0.01 ||
+		math.Abs(adj.Contrast-1.0) > 0.01 ||
+		math.Abs(adj.Saturation-1.0) > 0.01 ||
+		adj.Zoom > 1.01 ||
+		adj.WhiteBalance != 5600 ||
+		adj.Sharpness > 0.02 ||
+		adj.Vignette > 0.01
+}
 
 // CommandSpec represents an executable invocation plus its human-readable shell line.
 type CommandSpec struct {
@@ -112,21 +166,31 @@ func BuildScrcpyCommand(scrcpyBin string, st state.CameraState, pipeToStdout boo
 }
 
 // BuildFilterGraph constructs the FFmpeg filter_complex graph combining:
-// 1. Optional modular AI background stage
-// 2. Real-time image adjustments (exposure, brightness, contrast, saturation, white balance, zoom, sharpness, vignette)
-// 3. Effects (color LUT presets, film grain, mirror)
-// 4. Dual output split: full native quality to v4l2loopback and low-latency MJPEG stream to the web UI.
+// 1. Passthrough fast path when all Image/Look/Matte controls are at default values
+// 2. Clean split before heavy filters so /dev/video10 receives real FFmpeg effects while
+//    Web UI preview stays lightweight and renders effects on the GPU at 60fps.
 func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 bool) (extraInputs []string, graph string) {
 	w := st.Telemetry.Width
 	h := st.Telemetry.Height
-	fps := st.Telemetry.TargetFPS
 	adj := st.Adjustments
 	fx := st.Effects
 
-	var chains []string
-	currentPad := "0:v"
+	if !HasActiveEffects(st) {
+		if writeV4L2 {
+			return nil, "[0:v]split=2[v4l2_raw][prev_raw];[v4l2_raw]format=yuv420p[out_v4l2];[prev_raw]scale=960:-2:flags=fast_bilinear,format=yuvj420p[out_preview]"
+		}
+		return nil, "[0:v]scale=960:-2:flags=fast_bilinear,format=yuvj420p[out_preview]"
+	}
 
-	// Stage 1: Modular AI Background Removal / Blur / Replacement.
+	if !writeV4L2 {
+		return nil, "[0:v]scale=960:-2:flags=fast_bilinear,format=yuvj420p[out_preview]"
+	}
+
+	var chains []string
+	chains = append(chains, "[0:v]split=2[v4l2_raw][prev_raw]")
+	currentPad := "v4l2_raw"
+
+	// Stage 1: Modular AI Background Removal / Blur / Replacement on /dev/video10 branch.
 	if aiStage != nil {
 		inputs, aiFilter, active := aiStage.FilterGraph(currentPad, "bg_out", st.Background, w, h)
 		if active && aiFilter != "" {
@@ -136,7 +200,7 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 		}
 	}
 
-	// Stage 2: Image adjustments & effects filter chain on native stream.
+	// Stage 2: Image adjustments & effects filter chain on /dev/video10 branch.
 	var filters []string
 
 	switch fx.Rotation {
@@ -166,10 +230,9 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 	}
 
 	// Exposure + Brightness + Contrast + Saturation.
-	// Combine exposure (-1..1) as subtle brightness/gamma adjustment with eq.
 	combinedBrightness := clampVal(adj.Brightness+adj.Exposure*0.22, -1.0, 1.0)
 	gamma := clampVal(1.0+adj.Exposure*0.45, 0.4, 2.2)
-	if combinedBrightness != 0 || adj.Contrast != 1.0 || adj.Saturation != 1.0 || gamma != 1.0 {
+	if math.Abs(combinedBrightness) > 0.005 || math.Abs(adj.Contrast-1.0) > 0.005 || math.Abs(adj.Saturation-1.0) > 0.005 || math.Abs(gamma-1.0) > 0.005 {
 		filters = append(filters, fmt.Sprintf(
 			"eq=brightness=%.3f:contrast=%.3f:saturation=%.3f:gamma=%.3f",
 			combinedBrightness, adj.Contrast, adj.Saturation, gamma,
@@ -178,7 +241,7 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 
 	// White balance approximation relative to 5600K daylight neutral.
 	if adj.WhiteBalance != 5600 {
-		shift := float64(adj.WhiteBalance-5600) / 3000.0 // ~[-1.03, +0.96]
+		shift := float64(adj.WhiteBalance-5600) / 3000.0
 		rs := clampVal(shift*0.18, -0.35, 0.35)
 		bs := clampVal(-shift*0.18, -0.35, 0.35)
 		filters = append(filters, fmt.Sprintf("colorbalance=rm=%.3f:bm=%.3f:rh=%.3f:bh=%.3f", rs, bs, rs*0.6, bs*0.6))
@@ -190,7 +253,7 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 		filters = append(filters, fmt.Sprintf("unsharp=5:5:%.2f:5:5:0.0", amount))
 	}
 
-	// Color LUT presets (implemented with built-in FFmpeg grading filters so no external .cube files are required).
+	// Color LUT presets.
 	if lutFilter := buildLUTFilter(fx.ColorLUT); lutFilter != "" {
 		filters = append(filters, lutFilter)
 	}
@@ -210,27 +273,9 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 		filters = append(filters, fmt.Sprintf("noise=alls=%d:allf=t+u", strength))
 	}
 
-	filters = append(filters, fmt.Sprintf("fps=%d", fps))
-
-	procChain := fmt.Sprintf("[%s]%s[proc]", currentPad, strings.Join(filters, ","))
-	chains = append(chains, procChain)
-
-	// Stage 3: Split native output vs low-latency preview output.
-	previewFPS := fps
-	if previewFPS > 30 {
-		previewFPS = 30
-	}
-	if writeV4L2 {
-		chains = append(chains, fmt.Sprintf(
-			"[proc]split=2[v4l2_raw][prev_raw];[v4l2_raw]format=yuv420p[out_v4l2];[prev_raw]scale=960:-2:flags=fast_bilinear,fps=%d,format=yuvj420p[out_preview]",
-			previewFPS,
-		))
-	} else {
-		chains = append(chains, fmt.Sprintf(
-			"[proc]scale=960:-2:flags=fast_bilinear,fps=%d,format=yuvj420p[out_preview]",
-			previewFPS,
-		))
-	}
+	filters = append(filters, "format=yuv420p")
+	chains = append(chains, fmt.Sprintf("[%s]%s[out_v4l2]", currentPad, strings.Join(filters, ",")))
+	chains = append(chains, "[prev_raw]scale=960:-2:flags=fast_bilinear,format=yuvj420p[out_preview]")
 
 	return extraInputs, strings.Join(chains, ";")
 }
@@ -248,13 +293,20 @@ func BuildAndroidPlan(cfg config.Config, st state.CameraState, aiStage Backgroun
 
 	ffmpegArgs := []string{
 		"-hide_banner", "-loglevel", "warning",
+		"-threads", "0",
+		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 		"-probesize", "32",
 		"-analyzeduration", "0",
 		"-avioflags", "direct",
+	}
+	if SupportsCUDA(cfg.FFmpegBin) {
+		ffmpegArgs = append(ffmpegArgs, "-hwaccel", "cuda")
+	}
+	ffmpegArgs = append(ffmpegArgs,
 		"-framerate", fmt.Sprintf("%d", minInt(st.Telemetry.TargetFPS, 30)),
 		"-f", codec, "-i", "pipe:0",
-	}
+	)
 	ffmpegArgs = append(ffmpegArgs, extraInputs...)
 	ffmpegArgs = append(ffmpegArgs, "-filter_complex", filterGraph)
 	ffmpegArgs = appendFFmpegOutputs(ffmpegArgs, writeV4L2, st.Connection.V4L2Device)
@@ -307,14 +359,20 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 		}
 	case state.ModeAndroid:
 		inputArgs = []string{
+			"-fflags", "nobuffer",
 			"-flags", "low_delay",
 			"-probesize", "32",
 			"-analyzeduration", "0",
 			"-avioflags", "direct",
+		}
+		if SupportsCUDA(cfg.FFmpegBin) {
+			inputArgs = append(inputArgs, "-hwaccel", "cuda")
+		}
+		inputArgs = append(inputArgs,
 			"-framerate", fmt.Sprintf("%d", minInt(st.Telemetry.TargetFPS, 30)),
 			"-f", "h264",
 			"-i", "pipe:0",
-		}
+		)
 	default: // ModeDemo
 		inputArgs = []string{
 			"-re",
@@ -326,7 +384,7 @@ func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage Backgrou
 	extraInputs, filterGraph := BuildFilterGraph(st, aiStage, writeV4L2)
 	plan.FilterGraph = filterGraph
 
-	ffmpegArgs := append([]string{"-hide_banner", "-loglevel", "warning"}, inputArgs...)
+	ffmpegArgs := append([]string{"-hide_banner", "-loglevel", "warning", "-threads", "0"}, inputArgs...)
 	ffmpegArgs = append(ffmpegArgs, extraInputs...)
 	ffmpegArgs = append(ffmpegArgs, "-filter_complex", filterGraph)
 	ffmpegArgs = appendFFmpegOutputs(ffmpegArgs, writeV4L2, st.Connection.V4L2Device)

@@ -186,7 +186,7 @@ func DefaultAdjustments() ImageAdjustments {
 		Saturation:   1.0,
 		Zoom:         1.0,
 		WhiteBalance: 5600,
-		Sharpness:    0.35,
+		Sharpness:    0.0,
 		Vignette:     0.0,
 	}
 }

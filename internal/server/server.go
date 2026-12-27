@@ -302,7 +302,7 @@ func (s *Server) dispatchWSCommand(conn *ws.Conn, msg ControlMessage) {
 				st.Adjustments.Vignette = v
 			}
 		})
-		s.manager.ScheduleRestart(s.appCtx, 180*time.Millisecond)
+		s.manager.ScheduleRestart(s.appCtx, 250*time.Millisecond)
 		_ = s.sendJSON(conn, ServerMessage{Type: "ack", ID: msg.ID})
 
 	case "set_effects":
@@ -333,7 +333,7 @@ func (s *Server) dispatchWSCommand(conn *ws.Conn, msg ControlMessage) {
 				st.Effects.FlipH = *payload.Mirror
 			}
 		})
-		s.manager.ScheduleRestart(s.appCtx, 180*time.Millisecond)
+		s.manager.ScheduleRestart(s.appCtx, 250*time.Millisecond)
 		_ = s.sendJSON(conn, ServerMessage{Type: "ack", ID: msg.ID})
 
 	case "set_background":
@@ -357,7 +357,7 @@ func (s *Server) dispatchWSCommand(conn *ws.Conn, msg ControlMessage) {
 				st.Background.Backend = strings.TrimSpace(*payload.Backend)
 			}
 		})
-		s.manager.ScheduleRestart(s.appCtx, 180*time.Millisecond)
+		s.manager.ScheduleRestart(s.appCtx, 250*time.Millisecond)
 		_ = s.sendJSON(conn, ServerMessage{Type: "ack", ID: msg.ID})
 
 	case "pipeline_action":

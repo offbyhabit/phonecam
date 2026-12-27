@@ -93,6 +93,49 @@ let selectedMode = 'usb';
 let lastErrorMsg = '';
 let glassRenderer = null;
 
+// Reactive GPU preview mirror so sliders/toggles reflect at 60fps with zero FFmpeg stall.
+const previewFx = {
+  exposure: 0,
+  brightness: 0,
+  contrast: 1,
+  saturation: 1,
+  whiteBalance: 5600,
+  sharpness: 0,
+  vignette: 0,
+  zoom: 1,
+  rotation: 0,
+  flipH: false,
+  colorLut: 'none',
+  filmGrain: 0,
+  bgMode: 'none',
+};
+
+const grainTile = document.createElement('canvas');
+grainTile.width = 96;
+grainTile.height = 96;
+(() => {
+  const gctx = grainTile.getContext('2d');
+  const imgData = gctx.createImageData(96, 96);
+  const d = imgData.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = Math.floor(Math.random() * 255);
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+    d[i + 3] = 255;
+  }
+  gctx.putImageData(imgData, 0, 0);
+})();
+
+const wsDebounceTimers = new Map();
+function sendWSDebounced(key, type, payload, delayMs = 250) {
+  if (wsDebounceTimers.has(key)) clearTimeout(wsDebounceTimers.get(key));
+  wsDebounceTimers.set(key, setTimeout(() => {
+    wsDebounceTimers.delete(key);
+    sendWS(type, payload);
+  }, delayMs));
+}
+
 function notify(message, icon = 'info') {
   if (!message) return;
   toast(message, { icon, duration: 3200 });
@@ -109,7 +152,63 @@ window.addEventListener('resize', () => {
 });
 resizeCanvas();
 
-// Render live MJPEG frames onto pure obsidian source canvas
+function buildCanvasFilterString() {
+  let br = Math.max(0.15, 1 + previewFx.brightness + previewFx.exposure * 0.42);
+  let ct = Math.max(0.2, previewFx.contrast + previewFx.sharpness * 0.08);
+  let sat = Math.max(0, previewFx.saturation);
+  let gray = 0;
+  let sepia = 0;
+  let hue = 0;
+
+  switch (previewFx.colorLut) {
+    case 'cinematic':
+      ct *= 1.08;
+      sat *= 0.92;
+      sepia = 0.12;
+      hue = -6;
+      break;
+    case 'warm_film':
+      ct *= 1.04;
+      sat *= 1.06;
+      sepia = 0.28;
+      hue = -6;
+      break;
+    case 'cool_teal':
+      ct *= 1.06;
+      sat *= 0.95;
+      hue = -16;
+      break;
+    case 'bw_noir':
+      ct *= 1.22;
+      br *= 0.97;
+      gray = 1;
+      break;
+    case 'vivid':
+      ct *= 1.10;
+      sat *= 1.32;
+      break;
+  }
+
+  const parts = [
+    `brightness(${br.toFixed(3)})`,
+    `contrast(${ct.toFixed(3)})`,
+    `saturate(${sat.toFixed(3)})`,
+  ];
+  if (gray > 0) parts.push(`grayscale(${gray})`);
+  if (sepia > 0) parts.push(`sepia(${sepia.toFixed(2)})`);
+  if (hue !== 0) parts.push(`hue-rotate(${hue}deg)`);
+
+  if (previewFx.bgMode === 'soft_blur') {
+    parts.push('blur(6px)');
+  } else if (previewFx.bgMode === 'heavy_blur') {
+    parts.push('blur(14px)');
+  } else if (previewFx.bgMode === 'custom_image') {
+    parts.push('blur(10px)');
+  }
+  return parts.join(' ');
+}
+
+// Render live MJPEG frames onto pure obsidian source canvas with 60fps GPU effects
 function renderLoop() {
   const w = canvas.width;
   const h = canvas.height;
@@ -119,10 +218,62 @@ function renderLoop() {
   if (streamAttached && mjpegImg.complete && mjpegImg.naturalWidth > 0) {
     const iw = mjpegImg.naturalWidth;
     const ih = mjpegImg.naturalHeight;
-    const scale = iw < ih ? Math.min(w / iw, h / ih) : Math.max(w / iw, h / ih);
-    const dw = iw * scale;
-    const dh = ih * scale;
-    ctx.drawImage(mjpegImg, (w - dw) / 2, (h - dh) / 2, dw, dh);
+    const rad = ((previewFx.rotation || 0) * Math.PI) / 180;
+    const rotSwap = previewFx.rotation === 90 || previewFx.rotation === 270;
+    const effW = rotSwap ? ih : iw;
+    const effH = rotSwap ? iw : ih;
+    const baseScale = effW < effH ? Math.min(w / effW, h / effH) : Math.max(w / effW, h / effH);
+    const dw = iw * baseScale * Math.max(1, previewFx.zoom);
+    const dh = ih * baseScale * Math.max(1, previewFx.zoom);
+
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    if (rad !== 0) ctx.rotate(rad);
+    if (previewFx.flipH) ctx.scale(-1, 1);
+    ctx.filter = buildCanvasFilterString();
+    ctx.drawImage(mjpegImg, -dw / 2, -dh / 2, dw, dh);
+    ctx.restore();
+
+    // White balance temperature overlay
+    if (previewFx.whiteBalance !== 5600) {
+      const shift = (previewFx.whiteBalance - 5600) / 3000;
+      ctx.save();
+      if (shift < 0) {
+        ctx.fillStyle = `rgba(255, 165, 90, ${Math.min(0.22, Math.abs(shift) * 0.16).toFixed(3)})`;
+      } else {
+        ctx.fillStyle = `rgba(95, 170, 255, ${Math.min(0.22, shift * 0.16).toFixed(3)})`;
+      }
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+
+    // Vignette / Matte studio radial falloff
+    let vig = previewFx.vignette;
+    if (previewFx.bgMode === 'heavy_blur') vig = Math.max(vig, 0.40);
+    if (previewFx.bgMode === 'custom_image') vig = Math.max(vig, 0.55);
+    if (vig > 0.01) {
+      ctx.save();
+      const grad = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.25, w / 2, h / 2, Math.hypot(w, h) * 0.55);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(1, `rgba(0,0,0,${Math.min(0.85, vig * 0.85).toFixed(3)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+
+    // Film grain pattern overlay
+    if (previewFx.filmGrain > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.25, previewFx.filmGrain * 0.22);
+      ctx.globalCompositeOperation = 'overlay';
+      const pattern = ctx.createPattern(grainTile, 'repeat');
+      if (pattern) {
+        ctx.translate(Math.floor(Math.random() * 48), Math.floor(Math.random() * 48));
+        ctx.fillStyle = pattern;
+        ctx.fillRect(-48, -48, w + 96, h + 96);
+      }
+      ctx.restore();
+    }
   }
   requestAnimationFrame(renderLoop);
 }
@@ -281,6 +432,9 @@ function applyState(st) {
   for (const [key, item] of Object.entries(sliders)) {
     if (!item.el.contains(document.activeElement) && st.adjustments[key] !== undefined) {
       item.el.value = st.adjustments[key];
+      if (!wsDebounceTimers.has(`adj:${key}`)) {
+        previewFx[key] = st.adjustments[key];
+      }
     }
     item.out.textContent = item.fmt(item.el.value);
   }
@@ -289,13 +443,25 @@ function applyState(st) {
   rotateSegmented.value = String(st.effects.rotation || 0);
   if (!slFilmGrain.contains(document.activeElement)) {
     slFilmGrain.value = st.effects.filmGrain;
+    if (!wsDebounceTimers.has('fx:filmGrain')) {
+      previewFx.filmGrain = st.effects.filmGrain || 0;
+    }
   }
   valFilmGrain.textContent = Number(slFilmGrain.value).toFixed(2);
   chkMirror.checked = !!st.effects.flipH;
 
+  previewFx.colorLut = st.effects.colorLut || 'none';
+  previewFx.rotation = st.effects.rotation || 0;
+  previewFx.flipH = !!st.effects.flipH;
+  previewFx.bgMode = st.background.mode || 'none';
+
   bgSegmented.value = st.background.mode || 'none';
   chkAiBlurToggle.checked = st.background.mode === 'soft_blur' || st.background.mode === 'heavy_blur';
   customBgGroup.style.opacity = st.background.mode === 'custom_image' ? '1' : '0.45';
+
+  if (!cliDrawer.classList.contains('hidden')) {
+    refreshCliInspector();
+  }
 
   requestAnimationFrame(syncWebGLLenses);
 }
@@ -496,34 +662,63 @@ btnCloseCli.addEventListener('click', () => {
   requestAnimationFrame(syncWebGLLenses);
 });
 
-// Image adjustment sliders
+// Image adjustment sliders: instant GPU preview + 250ms debounced backend sync
 for (const [key, item] of Object.entries(sliders)) {
-  item.el.addEventListener('input', () => {
-    item.out.textContent = item.fmt(item.el.value);
-    sendWS('set_adjustments', { [key]: parseFloat(item.el.value) });
-  });
+  const pushValue = (immediate = false) => {
+    const val = parseFloat(item.el.value);
+    item.out.textContent = item.fmt(val);
+    previewFx[key] = val;
+    if (immediate) {
+      if (wsDebounceTimers.has(`adj:${key}`)) {
+        clearTimeout(wsDebounceTimers.get(`adj:${key}`));
+        wsDebounceTimers.delete(`adj:${key}`);
+      }
+      sendWS('set_adjustments', { [key]: val });
+    } else {
+      sendWSDebounced(`adj:${key}`, 'set_adjustments', { [key]: val }, 250);
+    }
+  };
+  item.el.addEventListener('input', () => pushValue(false));
+  item.el.addEventListener('change', () => pushValue(true));
 }
 
 // Orientation & Look / Effects
 rotateSegmented.addEventListener('change', (e) => {
-  sendWS('set_effects', { rotation: parseInt(e.detail.value, 10) || 0 });
+  const rot = parseInt(e.detail.value, 10) || 0;
+  previewFx.rotation = rot;
+  sendWS('set_effects', { rotation: rot });
 });
 
 lutSegmented.addEventListener('change', (e) => {
+  previewFx.colorLut = e.detail.value;
   sendWS('set_effects', { colorLut: e.detail.value });
 });
 
-slFilmGrain.addEventListener('input', () => {
-  valFilmGrain.textContent = Number(slFilmGrain.value).toFixed(2);
-  sendWS('set_effects', { filmGrain: parseFloat(slFilmGrain.value) });
-});
+const pushFilmGrain = (immediate = false) => {
+  const val = parseFloat(slFilmGrain.value);
+  valFilmGrain.textContent = Number(val).toFixed(2);
+  previewFx.filmGrain = val;
+  if (immediate) {
+    if (wsDebounceTimers.has('fx:filmGrain')) {
+      clearTimeout(wsDebounceTimers.get('fx:filmGrain'));
+      wsDebounceTimers.delete('fx:filmGrain');
+    }
+    sendWS('set_effects', { filmGrain: val });
+  } else {
+    sendWSDebounced('fx:filmGrain', 'set_effects', { filmGrain: val }, 250);
+  }
+};
+slFilmGrain.addEventListener('input', () => pushFilmGrain(false));
+slFilmGrain.addEventListener('change', () => pushFilmGrain(true));
 
 chkMirror.addEventListener('change', () => {
+  previewFx.flipH = chkMirror.checked;
   sendWS('set_effects', { flipH: chkMirror.checked });
 });
 
 // Matte / AI Background
 bgSegmented.addEventListener('change', (e) => {
+  previewFx.bgMode = e.detail.value;
   sendWS('set_background', {
     mode: e.detail.value,
     customImage: selectCustomBg.value,
@@ -531,8 +726,10 @@ bgSegmented.addEventListener('change', (e) => {
 });
 
 chkAiBlurToggle.addEventListener('change', () => {
+  const mode = chkAiBlurToggle.checked ? 'soft_blur' : 'none';
+  previewFx.bgMode = mode;
   sendWS('set_background', {
-    mode: chkAiBlurToggle.checked ? 'soft_blur' : 'none',
+    mode,
     customImage: selectCustomBg.value,
   });
 });

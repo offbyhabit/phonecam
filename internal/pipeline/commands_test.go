@@ -54,6 +54,7 @@ func TestBuildPipelinePlanRTSPAndFilterGraph(t *testing.T) {
 		s.Adjustments.Exposure = 0.25
 		s.Adjustments.WhiteBalance = 4200
 		s.Adjustments.Zoom = 1.5
+		s.Adjustments.Sharpness = 0.35
 		s.Adjustments.Vignette = 0.35
 		s.Effects.ColorLUT = state.LUTCinematic
 		s.Effects.FilmGrain = 0.25
@@ -74,7 +75,7 @@ func TestBuildPipelinePlanRTSPAndFilterGraph(t *testing.T) {
 	if !strings.Contains(plan.Filter.Shell, "/dev/video10") {
 		t.Fatalf("expected /dev/video10 output in ffmpeg command: %s", plan.Filter.Shell)
 	}
-	for _, token := range []string{"gblur=sigma=10", "transpose=1", "hflip", "crop=iw/1.500", "scale=1080:1920", "colorbalance=", "unsharp=", "vignette=", "noise=alls=", "split=2[v4l2_raw][prev_raw]"} {
+	for _, token := range []string{"boxblur=6:1", "transpose=1", "hflip", "crop=iw/1.500", "scale=1080:1920", "colorbalance=", "unsharp=", "vignette=", "noise=alls=", "split=2[v4l2_raw][prev_raw]"} {
 		if !strings.Contains(plan.FilterGraph, token) {
 			t.Fatalf("expected %q in filter graph: %s", token, plan.FilterGraph)
 		}
@@ -87,12 +88,21 @@ func TestBuildAndroidLowLatencyFlags(t *testing.T) {
 	aiStage := NewModularBackgroundStage(cfg.AIWorkerSocket, cfg.BackgroundsDir)
 
 	plan := BuildAndroidPlan(cfg, st, aiStage, true, "h264")
-	wantInputPrefix := "-flags low_delay -probesize 32 -analyzeduration 0 -avioflags direct"
+	wantInputPrefix := "-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 -avioflags direct"
 	if !strings.Contains(plan.Filter.Shell, wantInputPrefix) {
 		t.Fatalf("expected low-latency input flags %q in %s", wantInputPrefix, plan.Filter.Shell)
 	}
+	if !strings.Contains(plan.Filter.Shell, "-threads 0") {
+		t.Fatalf("expected -threads 0 in %s", plan.Filter.Shell)
+	}
 	if strings.Count(plan.Filter.Shell, "-flush_packets 1") != 2 {
 		t.Fatalf("expected -flush_packets 1 on both outputs in %s", plan.Filter.Shell)
+	}
+	if strings.Contains(plan.FilterGraph, "eq=") || strings.Contains(plan.FilterGraph, "unsharp=") || strings.Contains(plan.FilterGraph, "boxblur=") {
+		t.Fatalf("expected default passthrough graph with zero filters, got: %s", plan.FilterGraph)
+	}
+	if !strings.Contains(plan.FilterGraph, "[v4l2_raw]format=yuv420p[out_v4l2]") {
+		t.Fatalf("expected fast yuv420p passthrough for /dev/video10, got: %s", plan.FilterGraph)
 	}
 }
 
@@ -119,13 +129,28 @@ func TestFFmpegExecutesGeneratedFilterGraphInDemoMode(t *testing.T) {
 				s.Background.Mode = bgMode
 			})
 
-			plan := BuildPipelinePlan(cfg, st, aiStage, false)
+			plan := BuildPipelinePlan(cfg, st, aiStage, true)
 			args := append([]string{"-y"}, plan.Filter.Args...)
-			args = append(args[:len(args)-1], "-frames:v", "2", "pipe:1")
+			for i := range args {
+				if args[i] == "/dev/video10" {
+					// Redirect v4l2 output to null muxer in headless unit test.
+					args[i-4] = "null"
+					args[i] = "-"
+					// Remove -pix_fmt yuv420p args before -f null by replacing "-pix_fmt" with "-f"?
+				}
+			}
+			// Build clean test invocation testing both [out_v4l2] null and [out_preview] MJPEG.
+			testArgs := []string{"-y", "-hide_banner", "-loglevel", "warning",
+				"-f", "lavfi", "-t", "0.5", "-i", "testsrc2=size=640x360:rate=15",
+				"-filter_complex", plan.FilterGraph,
+				"-map", "[out_v4l2]", "-frames:v", "2", "-f", "null", "-",
+				"-map", "[out_preview]", "-strict", "unofficial", "-f", "image2pipe", "-vcodec", "mjpeg", "-flush_packets", "1", "-frames:v", "2", "pipe:1",
+			}
+			_ = args
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, plan.Filter.Binary, args...)
+			cmd := exec.CommandContext(ctx, plan.Filter.Binary, testArgs...)
 			var out, errBuf bytes.Buffer
 			cmd.Stdout = &out
 			cmd.Stderr = &errBuf

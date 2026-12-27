@@ -45,11 +45,12 @@ func TestAndroidTCPIngestToFFmpegPreview(t *testing.T) {
 		t.Skip("ffmpeg not installed")
 	}
 
-	// Generate a tiny real Annex-B H.264 stream (15 frames) using ffmpeg.
+	// Generate a real Annex-B H.264 stream with periodic keyframes (-g 5) simulating 1s IDR intervals.
 	genCmd := exec.Command(ffmpegPath,
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15",
 		"-frames:v", "15",
+		"-g", "5",
 		"-pix_fmt", "yuv420p",
 		"-c:v", "libx264", "-tune", "zerolatency", "-f", "h264", "pipe:1",
 	)

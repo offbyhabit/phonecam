@@ -53,15 +53,16 @@ func ReadFramedH264Stream(r io.Reader, dst io.Writer) error {
 type AndroidStreamSource struct {
 	Codec string
 
-	conn       net.Conn
-	done       chan struct{}
-	mu         sync.Mutex
-	sink       io.WriteCloser
-	needKey    bool
-	lastConfig []byte
-	pending    [][]byte
-	attached   bool
-	closed     bool
+	conn         net.Conn
+	done         chan struct{}
+	mu           sync.Mutex
+	sink         io.WriteCloser
+	needKey      bool
+	lastConfig   []byte
+	lastKeyframe []byte
+	pending      [][]byte
+	attached     bool
+	closed       bool
 }
 
 // AttachSink replaces the active downstream writer, prepending cached SPS/PPS/VPS
@@ -78,11 +79,14 @@ func (s *AndroidStreamSource) AttachSink(w io.WriteCloser, waitForKeyframe bool)
 	pending := s.pending
 	s.pending = nil
 	lastCfg := s.lastConfig
+	lastKey := s.lastKeyframe
 	closed := s.closed
 
 	// Flush buffered headers/frames asynchronously so unbuffered io.Pipe writers
 	// never block before ffmpegCmd.Start() begins reading from the pipe.
-	if (firstAttach && len(pending) > 0) || (len(lastCfg) > 0 && !waitForKeyframe) || closed {
+	// On filter restarts (waitForKeyframe), write cached SPS/PPS + last IDR immediately
+	// so FFmpeg completes stream probing without waiting for the next keyframe.
+	if (firstAttach && len(pending) > 0) || (len(lastCfg) > 0) || (waitForKeyframe && len(lastKey) > 0) || closed {
 		go func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -96,13 +100,24 @@ func (s *AndroidStreamSource) AttachSink(w io.WriteCloser, waitForKeyframe bool)
 						return
 					}
 				}
-			} else if len(lastCfg) > 0 && !waitForKeyframe {
-				if _, err := w.Write(lastCfg); err != nil {
-					_ = w.Close()
-					if s.sink == w {
-						s.sink = nil
+			} else {
+				if len(lastCfg) > 0 {
+					if _, err := w.Write(lastCfg); err != nil {
+						_ = w.Close()
+						if s.sink == w {
+							s.sink = nil
+						}
+						return
 					}
-					return
+				}
+				if waitForKeyframe && len(lastKey) > 0 {
+					if _, err := w.Write(lastKey); err != nil {
+						_ = w.Close()
+						if s.sink == w {
+							s.sink = nil
+						}
+						return
+					}
 				}
 			}
 			if closed || s.closed {
@@ -150,6 +165,11 @@ func (s *AndroidStreamSource) dispatchPacket(flags byte, payload []byte) {
 		cp := make([]byte, len(payload))
 		copy(cp, payload)
 		s.lastConfig = cp
+	}
+	if isKey && !isConfig {
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		s.lastKeyframe = cp
 	}
 	if s.sink == nil {
 		if !s.attached && len(s.pending) < 64 {
@@ -202,6 +222,9 @@ func StartPersistentTCPServer(ctx context.Context, listenAddr string, onStream f
 				}
 				log.Printf("[tcp-ingest] accept error: %v", err)
 				continue
+			}
+			if tcpConn, ok := conn.(*net.TCPConn); ok {
+				_ = tcpConn.SetNoDelay(true)
 			}
 			go handleTCPClient(ctx, conn, onStream)
 		}
