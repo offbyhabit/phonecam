@@ -3,36 +3,77 @@ package dev.phonecam.app.network
 import dev.phonecam.app.model.CameraControls
 import dev.phonecam.app.model.LensType
 import dev.phonecam.app.model.PhoneTelemetry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 class ControlWebSocketClient(
     private val onConnected: () -> Unit,
     private val onDisconnected: (String?) -> Unit,
+    private val onLog: (String) -> Unit,
     private val onControlsUpdate: (CameraControls) -> Unit,
     private val onLensSwitch: (LensType) -> Unit
 ) {
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
-        .connectTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var webSocket: WebSocket? = null
+    private var reconnectJob: Job? = null
     private var latestControls = CameraControls()
+    @Volatile
+    private var targetHost: String = "127.0.0.1"
+    @Volatile
+    private var targetPort: Int = 8090
+    @Volatile
+    private var shouldStayConnected = false
 
     fun connect(host: String, port: Int = 8090) {
-        disconnect()
-        val url = "ws://$host:$port/ws"
-        val req = Request.Builder().url(url).build()
+        targetHost = host.ifBlank { "127.0.0.1" }
+        targetPort = port
+        shouldStayConnected = true
+        reconnectJob?.cancel()
+
+        scope.launch {
+            openSocket()
+        }
+    }
+
+    private fun openSocket() {
+        runCatching { webSocket?.close(1000, "reconnecting") }
+        webSocket = null
+
+        val url = "ws://$targetHost:$targetPort/ws"
+        onLog("WS connecting $url")
+        val req = runCatching { Request.Builder().url(url).build() }.getOrElse { err ->
+            val msg = "ERR: invalid ws url"
+            onLog("$msg (${err.message})")
+            onDisconnected(msg)
+            return
+        }
 
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                onLog("WS connected $targetHost:$targetPort")
                 onConnected()
             }
 
@@ -41,37 +82,73 @@ class ControlWebSocketClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                onLog("WS closed ($code)")
                 onDisconnected(null)
+                scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                onDisconnected(t.message ?: "WebSocket connection failed")
+                val msg = formatWsError(t)
+                onLog("WS $msg")
+                onDisconnected(msg)
+                scheduleReconnect()
             }
         })
     }
 
+    private fun scheduleReconnect() {
+        if (!shouldStayConnected) return
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(4000)
+            if (shouldStayConnected) {
+                openSocket()
+            }
+        }
+    }
+
     fun sendTelemetry(telemetry: PhoneTelemetry, streaming: Boolean) {
         val ws = webSocket ?: return
-        val payload = JSONObject().apply {
-            put("batteryPercent", telemetry.batteryPercent)
-            put("thermalStatus", telemetry.thermalStatus)
-            put("actualFps", telemetry.actualFps.toDouble())
-            put("bitrateMbps", telemetry.actualBitrateMbps.toDouble())
-            put("width", telemetry.width)
-            put("height", telemetry.height)
-            put("activeLens", telemetry.activeLens.wireId)
-            put("streaming", streaming)
+        scope.launch {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("batteryPercent", telemetry.batteryPercent)
+                    put("thermalStatus", telemetry.thermalStatus)
+                    put("actualFps", telemetry.actualFps.toDouble())
+                    put("bitrateMbps", telemetry.actualBitrateMbps.toDouble())
+                    put("width", telemetry.width)
+                    put("height", telemetry.height)
+                    put("activeLens", telemetry.activeLens.wireId)
+                    put("streaming", streaming)
+                }
+                val msg = JSONObject().apply {
+                    put("type", "android_telemetry")
+                    put("payload", payload)
+                }
+                ws.send(msg.toString())
+            }
         }
-        val msg = JSONObject().apply {
-            put("type", "android_telemetry")
-            put("payload", payload)
-        }
-        ws.send(msg.toString())
     }
 
     fun disconnect() {
-        webSocket?.close(1000, "client closing")
-        webSocket = null
+        shouldStayConnected = false
+        reconnectJob?.cancel()
+        scope.launch {
+            runCatching { webSocket?.close(1000, "client closing") }
+            webSocket = null
+        }
+    }
+
+    fun destroy() {
+        disconnect()
+        scope.cancel()
+    }
+
+    private fun formatWsError(t: Throwable): String = when (t) {
+        is ConnectException -> "ERR: ws refused"
+        is SocketTimeoutException -> "ERR: ws timeout"
+        is UnknownHostException -> "ERR: invalid host"
+        else -> "ERR: ${t.message?.take(28) ?: "ws disconnected"}"
     }
 
     private fun handleIncomingJson(raw: String) {
@@ -81,15 +158,9 @@ class ControlWebSocketClient(
             val data = root.optJSONObject("data") ?: return
 
             when (type) {
-                "init" -> {
-                    data.optJSONObject("state")?.let { applyBackendState(it) }
-                }
-                "state" -> {
-                    applyBackendState(data)
-                }
-                "camera_control" -> {
-                    applyCameraControlPayload(data)
-                }
+                "init" -> data.optJSONObject("state")?.let { applyBackendState(it) }
+                "state" -> applyBackendState(data)
+                "camera_control" -> applyCameraControlPayload(data)
             }
         }
     }
@@ -108,10 +179,7 @@ class ControlWebSocketClient(
             }
             if (adj.has("whiteBalance")) {
                 val wb = adj.optInt("whiteBalance", 5600)
-                next = next.copy(
-                    whiteBalanceKelvin = wb,
-                    autoWhiteBalance = wb == 5600
-                )
+                next = next.copy(whiteBalanceKelvin = wb, autoWhiteBalance = wb == 5600)
             }
             if (adj.has("zoom")) {
                 next = next.copy(zoom = adj.optDouble("zoom", 1.0).toFloat())

@@ -221,6 +221,47 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 	return extraInputs, strings.Join(chains, ";")
 }
 
+// BuildAndroidPlan builds an FFmpeg pipeline reading raw Annex-B h264 or hevc frames from stdin.
+func BuildAndroidPlan(cfg config.Config, st state.CameraState, aiStage BackgroundStage, writeV4L2 bool, codec string) PipelinePlan {
+	if codec != "hevc" {
+		codec = "h264"
+	}
+	plan := PipelinePlan{
+		Mode: state.ModeAndroid,
+	}
+	extraInputs, filterGraph := BuildFilterGraph(st, aiStage, writeV4L2)
+	plan.FilterGraph = filterGraph
+
+	ffmpegArgs := []string{
+		"-hide_banner", "-loglevel", "warning",
+		"-fflags", "nobuffer", "-flags", "low_delay",
+		"-f", codec, "-i", "pipe:0",
+	}
+	ffmpegArgs = append(ffmpegArgs, extraInputs...)
+	ffmpegArgs = append(ffmpegArgs, "-filter_complex", filterGraph)
+	if writeV4L2 {
+		ffmpegArgs = append(ffmpegArgs,
+			"-map", "[out_v4l2]",
+			"-f", "v4l2",
+			"-pix_fmt", "yuv420p",
+			st.Connection.V4L2Device,
+		)
+	}
+	ffmpegArgs = append(ffmpegArgs,
+		"-map", "[out_preview]",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"-q:v", "5",
+		"pipe:1",
+	)
+	plan.Filter = CommandSpec{
+		Binary: cfg.FFmpegBin,
+		Args:   ffmpegArgs,
+		Shell:  formatShell(cfg.FFmpegBin, ffmpegArgs),
+	}
+	return plan
+}
+
 // BuildPipelinePlan builds the exact commands for the current camera state and environment.
 func BuildPipelinePlan(cfg config.Config, st state.CameraState, aiStage BackgroundStage, writeV4L2 bool) PipelinePlan {
 	plan := PipelinePlan{

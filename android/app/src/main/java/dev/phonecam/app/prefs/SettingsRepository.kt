@@ -35,8 +35,8 @@ class SettingsRepository(context: Context) {
 
     var resolutionPreset: ResolutionPreset
         get() = runCatching {
-            ResolutionPreset.valueOf(prefs.getString(KEY_RES, ResolutionPreset.FHD_60.name)!!)
-        }.getOrDefault(ResolutionPreset.FHD_60)
+            ResolutionPreset.valueOf(prefs.getString(KEY_RES, ResolutionPreset.FHD_30.name)!!)
+        }.getOrDefault(ResolutionPreset.FHD_30)
         set(value) = prefs.edit().putString(KEY_RES, value.name).apply()
 
     var codec: VideoCodec

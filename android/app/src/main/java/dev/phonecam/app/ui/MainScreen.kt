@@ -15,13 +15,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Switch
@@ -29,7 +32,10 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -43,6 +49,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -84,6 +91,7 @@ fun MainScreen(
     streamState: StreamState,
     wsConnected: Boolean,
     errorMessage: String?,
+    debugLogs: List<String>,
     transport: TransportMode,
     hostIp: String,
     activeLens: LensType,
@@ -104,6 +112,7 @@ fun MainScreen(
     onRequestPermission: () -> Unit
 ) {
     val isLive = streamState == StreamState.LIVE || streamState == StreamState.CONNECTING
+    var showLogPanel by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -113,6 +122,8 @@ fun MainScreen(
         // Full-screen live Camera2 preview when streaming and OLED dim is off
         if (hasCameraPermission && isLive && !dimScreen) {
             LiveCameraPreview(
+                bufferWidth = resolution.width,
+                bufferHeight = resolution.height,
                 modifier = Modifier.fillMaxSize(),
                 onSurfaceChanged = onPreviewSurfaceChanged
             )
@@ -123,7 +134,6 @@ fun MainScreen(
             }
         }
 
-        // Minimal viewfinder crop marks when idle or OLED dimmed
         if (!isLive || dimScreen) {
             ViewfinderIdleBackdrop(
                 dimmed = dimScreen,
@@ -140,34 +150,47 @@ fun MainScreen(
                 .alpha(if (dimScreen) 0.35f else 1f),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Top floating Liquid Glass telemetry pill
+            // Top floating Liquid Glass telemetry pill + toggleable mini debug log
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                StatusPill(
-                    state = streamState,
-                    wsConnected = wsConnected,
-                    transport = transport,
-                    fps = telemetry.actualFps,
-                    bitrateMbps = telemetry.actualBitrateMbps,
-                    batteryPercent = telemetry.batteryPercent
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPill(
+                        state = streamState,
+                        wsConnected = wsConnected,
+                        errorMessage = errorMessage,
+                        transport = transport,
+                        fps = telemetry.actualFps,
+                        bitrateMbps = telemetry.actualBitrateMbps,
+                        batteryPercent = telemetry.batteryPercent,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
 
-                if (!errorMessage.isNullOrBlank()) {
                     LiquidGlassContainer(
                         shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.padding(horizontal = 8.dp)
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .clickable { showLogPanel = !showLogPanel }
                     ) {
                         Text(
-                            text = errorMessage,
-                            color = SemAmber,
-                            fontSize = 11.sp,
+                            text = if (showLogPanel) "HIDE" else "LOG",
+                            color = TextPrimary,
                             fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
                         )
                     }
+                }
+
+                if (showLogPanel) {
+                    MiniDebugLogPanel(logs = debugLogs)
                 }
             }
 
@@ -208,14 +231,14 @@ fun MainScreen(
                     }
                 }
 
-                // Lens Switcher Pill
+                // Lens, Transport & Format Glass Panel
                 LiquidGlassContainer(
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(11.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -424,6 +447,42 @@ fun MainScreen(
 }
 
 @Composable
+private fun MiniDebugLogPanel(logs: List<String>) {
+    val scroll = rememberScrollState()
+    LiquidGlassContainer(
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp, max = 140.dp)
+                .verticalScroll(scroll)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (logs.isEmpty()) {
+                Text(
+                    text = "No events yet",
+                    color = TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp
+                )
+            } else {
+                logs.forEach { line ->
+                    Text(
+                        text = line,
+                        color = if (line.contains("ERR:", ignoreCase = true)) SemAmber else TextPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LiquidGlassContainer(
     shape: Shape,
     modifier: Modifier = Modifier,
@@ -440,7 +499,6 @@ private fun LiquidGlassContainer(
             .clip(shape)
             .border(width = 0.75.dp, brush = SpecularRimBrush, shape = shape)
     ) {
-        // Blurred translucent backdrop layer kept separate so text stays crisp
         Box(
             modifier = Modifier
                 .matchParentSize()
@@ -470,6 +528,8 @@ private fun GlassSegmentedTrack(
 
 @Composable
 private fun LiveCameraPreview(
+    bufferWidth: Int,
+    bufferHeight: Int,
     modifier: Modifier = Modifier,
     onSurfaceChanged: (Surface?) -> Unit
 ) {
@@ -477,7 +537,7 @@ private fun LiveCameraPreview(
 
     DisposableEffect(Unit) {
         onDispose {
-            activeSurfaceHolder[0]?.release()
+            runCatching { activeSurfaceHolder[0]?.release() }
             activeSurfaceHolder[0] = null
             onSurfaceChanged(null)
         }
@@ -489,15 +549,20 @@ private fun LiveCameraPreview(
             TextureView(context).apply {
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                        val s = Surface(st)
-                        activeSurfaceHolder[0] = s
-                        onSurfaceChanged(s)
+                        runCatching {
+                            st.setDefaultBufferSize(bufferWidth, bufferHeight)
+                            val s = Surface(st)
+                            activeSurfaceHolder[0] = s
+                            onSurfaceChanged(s)
+                        }.onFailure {
+                            onSurfaceChanged(null)
+                        }
                     }
 
                     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
 
                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                        activeSurfaceHolder[0]?.release()
+                        runCatching { activeSurfaceHolder[0]?.release() }
                         activeSurfaceHolder[0] = null
                         onSurfaceChanged(null)
                         return true
@@ -534,23 +599,26 @@ private fun ViewfinderIdleBackdrop(
 private fun StatusPill(
     state: StreamState,
     wsConnected: Boolean,
+    errorMessage: String?,
     transport: TransportMode,
     fps: Float,
     bitrateMbps: Float,
-    batteryPercent: Int
+    batteryPercent: Int,
+    modifier: Modifier = Modifier
 ) {
-    val dotColor = when (state) {
-        StreamState.LIVE -> SemRed
-        StreamState.CONNECTING -> SemAmber
-        StreamState.ERROR -> SemAmber
-        StreamState.IDLE -> if (wsConnected) SemGreen else TextMuted
+    val dotColor = when {
+        state == StreamState.LIVE -> SemRed
+        state == StreamState.CONNECTING -> SemAmber
+        !errorMessage.isNullOrBlank() || state == StreamState.ERROR -> SemAmber
+        wsConnected -> SemGreen
+        else -> TextMuted
     }
 
-    LiquidGlassContainer(shape = RoundedCornerShape(999.dp)) {
+    LiquidGlassContainer(shape = RoundedCornerShape(999.dp), modifier = modifier) {
         Row(
-            modifier = Modifier.padding(horizontal = 15.dp, vertical = 9.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -558,15 +626,32 @@ private fun StatusPill(
                     .clip(CircleShape)
                     .background(dotColor)
             )
-            PillText(state.label, bold = true)
-            PillSep()
-            PillText(transport.label)
-            PillSep()
-            PillText("${fps.toInt()}fps")
-            PillSep()
-            PillText("%.1fM".format(bitrateMbps))
-            PillSep()
-            PillText("$batteryPercent%")
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = errorMessage,
+                    color = SemAmber,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                PillSep()
+                PillText(transport.label)
+                PillSep()
+                PillText("$batteryPercent%")
+            } else {
+                PillText(state.label, bold = true)
+                PillSep()
+                PillText(transport.label)
+                PillSep()
+                PillText("${fps.toInt()}fps")
+                PillSep()
+                PillText("%.1fM".format(bitrateMbps))
+                PillSep()
+                PillText("$batteryPercent%")
+            }
         }
     }
 }

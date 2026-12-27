@@ -2,6 +2,7 @@ package dev.phonecam.app.camera
 
 import android.annotation.SuppressLint
 import android.graphics.Rect
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -18,17 +19,27 @@ import android.os.HandlerThread
 import android.util.Range
 import android.view.Surface
 import dev.phonecam.app.model.CameraControls
-import dev.phonecam.app.model.LensType
 import dev.phonecam.app.model.ResolutionPreset
 import dev.phonecam.app.model.VideoCodec
 import dev.phonecam.app.network.TcpStreamClient
+import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
 class VideoStreamPipeline(
     private val cameraManager: CameraManager,
     private val onStats: (fps: Float, bitrateMbps: Float) -> Unit,
+    private val onLog: (String) -> Unit,
     private val onError: (String) -> Unit
 ) {
+    private data class EncoderSpec(
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateBps: Int,
+        val codec: VideoCodec,
+        val includeBitrateMode: Boolean
+    )
+
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
 
@@ -45,7 +56,8 @@ class VideoStreamPipeline(
     @Volatile
     private var isStreaming = false
     private var currentControls = CameraControls()
-    private var currentCodec = VideoCodec.H264
+    private var activeCodec = VideoCodec.H264
+    private var activeFps = 30
 
     private var windowStartNs = System.nanoTime()
     private var framesInWindow = 0
@@ -63,7 +75,6 @@ class VideoStreamPipeline(
     ) {
         stop()
         currentControls = controls
-        currentCodec = codec
         previewSurface = localPreviewSurface
 
         val thread = HandlerThread("PhoneCam-Camera2").apply { start() }
@@ -73,126 +84,225 @@ class VideoStreamPipeline(
 
         try {
             characteristics = cameraManager.getCameraCharacteristics(cameraId)
-            val sender = TcpStreamClient(host, port) { err ->
+        } catch (e: Exception) {
+            onLog("Camera2 characteristics failed: ${e.message}")
+            onError("ERR: camera unavailable")
+            stop()
+            return
+        }
+
+        val sender = TcpStreamClient(
+            host = host,
+            port = port,
+            onConnected = {
+                onLog("Stream link ready")
+            },
+            onLog = onLog,
+            onError = { err ->
                 onError(err)
-            }.also { it.start() }
-            tcpClient = sender
-
-            val format = MediaFormat.createVideoFormat(codec.mimeType, preset.width, preset.height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrateBps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, preset.fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             }
+        ).also { it.start() }
+        tcpClient = sender
 
-            val encoder = MediaCodec.createEncoderByType(codec.mimeType)
-            encoder.setCallback(object : MediaCodec.Callback() {
-                override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {}
+        val configured = configureEncoderWithFallback(preset, codec, handler, sender)
+        if (configured == null) {
+            onError("ERR: encoder config failed")
+            stop()
+            return
+        }
 
-                override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                    if (!isStreaming) return
-                    try {
-                        val buf = mc.getOutputBuffer(index)
-                        if (buf != null && info.size > 0) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
+        val (encoder, inputSurface, chosenSpec) = configured
+        mediaCodec = encoder
+        encoderSurface = inputSurface
+        activeCodec = chosenSpec.codec
+        activeFps = chosenSpec.fps
+        isStreaming = true
+        windowStartNs = System.nanoTime()
+        framesInWindow = 0
+        bytesInWindow = 0L
 
-                            val codecFlag = if (currentCodec == VideoCodec.H265) TcpStreamClient.FLAG_HEVC else 0
-                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-
-                            if (isConfig) {
-                                val cfg = ByteArray(info.size)
-                                buf.get(cfg)
-                                codecConfigBytes = cfg
-                                sender.send(java.nio.ByteBuffer.wrap(cfg), cfg.size, TcpStreamClient.FLAG_CONFIG or codecFlag)
-                            } else {
-                                if (isKey) {
-                                    codecConfigBytes?.let { cfg ->
-                                        sender.send(java.nio.ByteBuffer.wrap(cfg), cfg.size, TcpStreamClient.FLAG_CONFIG or codecFlag)
-                                    }
-                                }
-                                var flags = codecFlag
-                                if (isKey) flags = flags or TcpStreamClient.FLAG_KEYFRAME
-                                sender.send(buf, info.size, flags)
-                                recordFrameStats(info.size)
-                            }
-                        }
-                    } catch (e: Exception) {
-                        onError("Encoder output error: ${e.message}")
-                    } finally {
-                        runCatching { mc.releaseOutputBuffer(index, false) }
-                    }
-                }
-
-                override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                    this@VideoStreamPipeline.onError("MediaCodec error: ${e.message}")
-                }
-
-                override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {}
-            }, handler)
-
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val inputSurface = encoder.createInputSurface()
-            encoder.start()
-
-            mediaCodec = encoder
-            encoderSurface = inputSurface
-            isStreaming = true
-            windowStartNs = System.nanoTime()
-            framesInWindow = 0
-            bytesInWindow = 0L
-
+        try {
+            onLog("Opening camera $cameraId (${chosenSpec.width}x${chosenSpec.height}@${chosenSpec.fps})")
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    if (!isStreaming) {
+                        runCatching { device.close() }
+                        return
+                    }
                     cameraDevice = device
-                    createSession(device, inputSurface, preset.fps, handler)
+                    onLog("Camera $cameraId opened")
+                    createSession(device, inputSurface, chosenSpec.fps, handler)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
-                    device.close()
+                    onLog("Camera $cameraId disconnected")
+                    runCatching { device.close() }
                     cameraDevice = null
+                    onError("ERR: camera disconnected")
                 }
 
                 override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
+                    onLog("Camera2 error code=$error")
+                    runCatching { device.close() }
                     cameraDevice = null
-                    onError("Camera2 device error ($error)")
+                    this@VideoStreamPipeline.onError("ERR: camera error $error")
                 }
             }, handler)
+        } catch (se: SecurityException) {
+            onLog("Camera permission denied: ${se.message}")
+            onError("ERR: camera denied")
+            stop()
         } catch (e: Exception) {
-            onError("Failed to start pipeline: ${e.message}")
+            onLog("openCamera failed: ${e.message}")
+            onError("ERR: camera open failed")
             stop()
         }
     }
 
-    private fun createSession(device: CameraDevice, encodeSurface: Surface, fps: Int, handler: Handler) {
+    private fun configureEncoderWithFallback(
+        preset: ResolutionPreset,
+        codec: VideoCodec,
+        handler: Handler,
+        sender: TcpStreamClient
+    ): Triple<MediaCodec, Surface, EncoderSpec>? {
+        val candidates = listOf(
+            EncoderSpec(preset.width, preset.height, preset.fps, preset.bitrateBps, codec, true),
+            EncoderSpec(1920, 1080, 30, 10_000_000, VideoCodec.H264, false),
+            EncoderSpec(1280, 720, 30, 6_000_000, VideoCodec.H264, false)
+        )
+
+        for (spec in candidates) {
+            var encoder: MediaCodec? = null
+            try {
+                val format = MediaFormat.createVideoFormat(spec.codec.mimeType, spec.width, spec.height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, spec.bitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    if (spec.includeBitrateMode) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                    }
+                }
+
+                encoder = MediaCodec.createEncoderByType(spec.codec.mimeType)
+                encoder.setCallback(object : MediaCodec.Callback() {
+                    override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {}
+
+                    override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                        if (!isStreaming) return
+                        try {
+                            val buf = mc.getOutputBuffer(index)
+                            if (buf != null && info.size > 0) {
+                                buf.position(info.offset)
+                                buf.limit(info.offset + info.size)
+
+                                val codecFlag = if (activeCodec == VideoCodec.H265) TcpStreamClient.FLAG_HEVC else 0
+                                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                                if (isConfig) {
+                                    val cfg = ByteArray(info.size)
+                                    buf.get(cfg)
+                                    codecConfigBytes = cfg
+                                    sender.send(ByteBuffer.wrap(cfg), cfg.size, TcpStreamClient.FLAG_CONFIG or codecFlag)
+                                } else {
+                                    if (isKey) {
+                                        codecConfigBytes?.let { cfg ->
+                                            sender.send(ByteBuffer.wrap(cfg), cfg.size, TcpStreamClient.FLAG_CONFIG or codecFlag)
+                                        }
+                                    }
+                                    var flags = codecFlag
+                                    if (isKey) flags = flags or TcpStreamClient.FLAG_KEYFRAME
+                                    sender.send(buf, info.size, flags)
+                                    recordFrameStats(info.size)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            onLog("Encoder buffer error: ${e.message}")
+                        } finally {
+                            runCatching { mc.releaseOutputBuffer(index, false) }
+                        }
+                    }
+
+                    override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                        onLog("MediaCodec async error: ${e.message}")
+                        this@VideoStreamPipeline.onError("ERR: codec failed")
+                    }
+
+                    override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                        onLog("Encoder active: ${spec.codec.label} ${spec.width}x${spec.height}@${spec.fps}")
+                    }
+                }, handler)
+
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val inputSurface = encoder.createInputSurface()
+                encoder.start()
+                onLog("MediaCodec configured ${spec.codec.label} ${spec.width}x${spec.height}@${spec.fps}")
+                return Triple(encoder, inputSurface, spec)
+            } catch (e: Exception) {
+                onLog("Codec fallback from ${spec.width}x${spec.height}@${spec.fps}: ${e.javaClass.simpleName}")
+                runCatching { encoder?.release() }
+            }
+        }
+        return null
+    }
+
+    private fun createSession(
+        device: CameraDevice,
+        encodeSurface: Surface,
+        fps: Int,
+        handler: Handler,
+        includePreview: Boolean = true
+    ) {
+        val validPreview = if (includePreview) previewSurface?.takeIf { it.isValid } else null
         val targets = buildList {
             add(encodeSurface)
-            previewSurface?.takeIf { it.isValid }?.let { add(it) }
+            if (validPreview != null) add(validPreview)
         }
-        @Suppress("DEPRECATION")
-        device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(session: CameraCaptureSession) {
-                captureSession = session
-                applyRepeatingRequest(fps)
-            }
+        try {
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (!isStreaming) {
+                        runCatching { session.close() }
+                        return
+                    }
+                    captureSession = session
+                    onLog("CaptureSession configured (${targets.size} surfaces)")
+                    applyRepeatingRequest(fps, includePreview = validPreview != null)
+                }
 
-            override fun onConfigureFailed(session: CameraCaptureSession) {
-                onError("Camera2 capture session configuration failed")
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (validPreview != null) {
+                        onLog("Session with preview rejected; retrying encoder-only")
+                        previewSurface = null
+                        createSession(device, encodeSurface, fps, handler, includePreview = false)
+                    } else {
+                        onLog("CaptureSession configure failed")
+                        onError("ERR: camera session failed")
+                    }
+                }
+            }, handler)
+        } catch (e: Exception) {
+            if (validPreview != null) {
+                onLog("Preview surface failed (${e.message}); retrying encoder-only")
+                previewSurface = null
+                createSession(device, encodeSurface, fps, handler, includePreview = false)
+            } else {
+                onLog("createCaptureSession exception: ${e.message}")
+                onError("ERR: session exception")
             }
-        }, handler)
+        }
     }
 
-    fun updateControls(controls: CameraControls, targetFps: Int = 60) {
+    fun updateControls(controls: CameraControls, targetFps: Int = activeFps) {
         currentControls = controls
         if (isStreaming) {
-            cameraHandler?.post { applyRepeatingRequest(targetFps) }
+            cameraHandler?.post { applyRepeatingRequest(targetFps, includePreview = previewSurface?.isValid == true) }
         }
     }
 
-    private fun applyRepeatingRequest(targetFps: Int) {
+    private fun applyRepeatingRequest(targetFps: Int, includePreview: Boolean) {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val encSurface = encoderSurface ?: return
@@ -201,23 +311,22 @@ class VideoStreamPipeline(
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(encSurface)
-                previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                if (includePreview) {
+                    previewSurface?.takeIf { it.isValid }?.let { addTarget(it) }
+                }
 
                 set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(minOf(30, targetFps), targetFps))
 
-                // Exposure / Manual ISO + Shutter
                 if (currentControls.iso != null || currentControls.shutterSpeedNs != null) {
                     set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                     currentControls.iso?.let { iso ->
                         val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-                        val clamped = isoRange?.clamp(iso) ?: iso
-                        set(CaptureRequest.SENSOR_SENSITIVITY, clamped)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, isoRange?.clamp(iso) ?: iso)
                     }
                     currentControls.shutterSpeedNs?.let { ns ->
                         val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-                        val clamped = expRange?.clamp(ns) ?: ns
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, clamped)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, expRange?.clamp(ns) ?: ns)
                     }
                 } else {
                     set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
@@ -228,7 +337,6 @@ class VideoStreamPipeline(
                     }
                 }
 
-                // White Balance
                 if (currentControls.autoWhiteBalance) {
                     set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
                 } else {
@@ -237,7 +345,6 @@ class VideoStreamPipeline(
                     set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggbGains(currentControls.whiteBalanceKelvin))
                 }
 
-                // Zoom
                 val zoom = currentControls.zoom.coerceAtLeast(1.0f)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -253,7 +360,6 @@ class VideoStreamPipeline(
                     }
                 }
 
-                // Autofocus / Manual focus
                 if (currentControls.autoFocus) {
                     set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 } else {
@@ -262,15 +368,19 @@ class VideoStreamPipeline(
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, currentControls.focusDistance.coerceIn(0f, minDist))
                 }
 
-                // Torch
                 set(
                     CaptureRequest.FLASH_MODE,
                     if (currentControls.torchEnabled) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
                 )
             }
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
-        } catch (e: Exception) {
-            onError("Failed to update Camera2 controls: ${e.message}")
+        } catch (e: CameraAccessException) {
+            onLog("Repeating request CameraAccess: ${e.message}")
+            onError("ERR: camera access lost")
+        } catch (e: IllegalStateException) {
+            onLog("Repeating request state error: ${e.message}")
+        } catch (e: IllegalArgumentException) {
+            onLog("Repeating request arg error: ${e.message}")
         }
     }
 
@@ -305,7 +415,7 @@ class VideoStreamPipeline(
         encoderSurface = null
         codecConfigBytes = null
 
-        tcpClient?.stop()
+        tcpClient?.destroy()
         tcpClient = null
 
         cameraThread?.quitSafely()
@@ -315,7 +425,6 @@ class VideoStreamPipeline(
     }
 
     private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
-        // Approximate daylight-centered RGB gain curve over 2500K..8500K
         val shift = (kelvin.coerceIn(2500, 8500) - 5600) / 3000f
         val red = (1.6f + shift * 0.55f).coerceIn(0.9f, 2.5f)
         val blue = (1.6f - shift * 0.55f).coerceIn(0.9f, 2.5f)

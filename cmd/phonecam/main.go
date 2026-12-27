@@ -36,14 +36,19 @@ func main() {
 	mgr := pipeline.NewManager(cfg, store, aiStage, previewHub)
 
 	probe := mgr.Probe(ctx)
-	log.Printf("PhoneCam controller starting on %s | v4l2=%s (%s) | scrcpy=%v | adb=%v | ffmpeg=%v",
+	log.Printf("PhoneCam controller starting on %s (tcp-ingest %s) | v4l2=%s (%s) | scrcpy=%v | adb=%v | ffmpeg=%v",
 		cfg.ListenAddr,
+		cfg.IngestAddr,
 		cfg.V4L2Device,
 		probe.V4L2.Summary,
 		probe.ScrcpyFound,
 		probe.ADBFound,
 		probe.FFmpegFound,
 	)
+
+	if err := mgr.StartAndroidIngestServer(ctx); err != nil {
+		log.Printf("android tcp ingest listener error: %v", err)
+	}
 
 	if cfg.DemoMode {
 		if err := mgr.Start(ctx); err != nil {

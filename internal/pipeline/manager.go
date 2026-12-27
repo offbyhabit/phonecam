@@ -102,6 +102,55 @@ func (m *Manager) InspectPlan(ctx context.Context) PipelinePlan {
 	return BuildPipelinePlan(m.cfg, st, m.aiStage, v4l2.Exists && v4l2.Writable)
 }
 
+// StartAndroidIngestServer starts the always-on TCP listener on cfg.IngestAddr (e.g. :9000)
+// so the native Android companion app can connect over LAN Wi-Fi or USB adb reverse at any time.
+func (m *Manager) StartAndroidIngestServer(parentCtx context.Context) error {
+	if m.cfg.IngestAddr == "" {
+		return nil
+	}
+	return StartPersistentTCPServer(parentCtx, m.cfg.IngestAddr, func(codec string, stream io.ReadCloser) {
+		m.handleIncomingAndroidStream(parentCtx, codec, stream)
+	})
+}
+
+func (m *Manager) handleIncomingAndroidStream(parentCtx context.Context, codec string, stream io.ReadCloser) {
+	m.Stop()
+
+	st := m.store.Update(func(s *state.CameraState) {
+		s.Connection.Mode = state.ModeAndroid
+		s.Telemetry.Status = state.StatusConnecting
+		s.Telemetry.LastError = ""
+		s.Telemetry.StartedAt = time.Now()
+		s.Telemetry.UptimeSec = 0
+	})
+
+	report := m.Probe(parentCtx)
+	if !report.FFmpegFound {
+		_ = stream.Close()
+		m.failPipeline(fmt.Errorf("ffmpeg binary %q not found", m.cfg.FFmpegBin))
+		return
+	}
+
+	writeV4L2 := report.V4L2.Exists && report.V4L2.Writable
+	plan := BuildAndroidPlan(m.cfg, st, m.aiStage, writeV4L2, codec)
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	m.mu.Lock()
+	m.cancelRun = cancel
+	m.runDone = done
+	m.mu.Unlock()
+
+	defer func() {
+		_ = stream.Close()
+		close(done)
+	}()
+
+	ffmpegCmd := exec.CommandContext(ctx, plan.Filter.Binary, plan.Filter.Args...)
+	ffmpegCmd.Stdin = stream
+	m.runFFmpegOutputLoop(ctx, ffmpegCmd, nil, nil, nil)
+}
+
 // Start launches the active camera pipeline in the background.
 func (m *Manager) Start(parentCtx context.Context) error {
 	m.Stop()
@@ -234,7 +283,6 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 
 	ffmpegCmd = exec.CommandContext(runCtx, plan.Filter.Binary, plan.Filter.Args...)
 
-	var tcpIngestPipe io.WriteCloser
 	var lastScrcpyErrMu sync.Mutex
 	var lastScrcpyErr string
 	sinkReady := make(chan struct{})
@@ -286,12 +334,12 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 	}
 
 	if plan.Mode == state.ModeAndroid {
-		stdin, err := ffmpegCmd.StdinPipe()
-		if err != nil {
-			m.failPipeline(fmt.Errorf("ffmpeg stdin pipe: %w", err))
-			return
-		}
-		tcpIngestPipe = stdin
+		// In manual ModeAndroid start, keep pipeline idle until Android connects to :9000.
+		m.store.Update(func(s *state.CameraState) {
+			s.Telemetry.Status = state.StatusConnecting
+		})
+		<-ctx.Done()
+		return
 	} else if plan.PipedIngest && plan.Ingest != nil {
 		if !startScrcpy(true) {
 			return
@@ -319,6 +367,20 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 		}
 	}
 
+	m.runFFmpegOutputLoop(ctx, ffmpegCmd, ingestCmd, ingestDone, func() string {
+		lastScrcpyErrMu.Lock()
+		defer lastScrcpyErrMu.Unlock()
+		return lastScrcpyErr
+	})
+}
+
+func (m *Manager) runFFmpegOutputLoop(
+	ctx context.Context,
+	ffmpegCmd *exec.Cmd,
+	ingestCmd *exec.Cmd,
+	ingestDone chan error,
+	scrcpyErrFn func() string,
+) {
 	ffmpegOut, err := ffmpegCmd.StdoutPipe()
 	if err != nil {
 		m.failPipeline(fmt.Errorf("ffmpeg stdout pipe: %w", err))
@@ -344,17 +406,7 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 		return
 	}
 
-	if tcpIngestPipe != nil {
-		go func() {
-			if err := ListenTCPVideoIngest(ctx, m.cfg.IngestAddr, tcpIngestPipe); err != nil && ctx.Err() == nil {
-				log.Printf("tcp ingest error: %v", err)
-			}
-		}()
-	}
-
-	// Track live FPS from delivered MJPEG preview frames.
 	var framesInWindow atomic.Int64
-	var bytesInWindow atomic.Int64
 	stopMetrics := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
@@ -367,7 +419,6 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 				return
 			case <-ticker.C:
 				fc := framesInWindow.Swap(0)
-				_ = bytesInWindow.Swap(0)
 				if fc > 0 {
 					m.store.Update(func(s *state.CameraState) {
 						s.Telemetry.Status = state.StatusStreaming
@@ -382,7 +433,6 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 	var firstFrame sync.Once
 	readErr := ReadMJPEGStream(ffmpegOut, m.preview, func(sz int) {
 		framesInWindow.Add(1)
-		bytesInWindow.Add(int64(sz))
 		firstFrame.Do(func() {
 			m.store.Update(func(s *state.CameraState) {
 				s.Telemetry.Status = state.StatusStreaming
@@ -393,8 +443,11 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 	close(stopMetrics)
 
 	waitErr := ffmpegCmd.Wait()
-	if ingestCmd != nil && plan.PipedIngest {
-		<-ingestDone
+	if ingestCmd != nil && ingestDone != nil {
+		select {
+		case <-ingestDone:
+		case <-time.After(1 * time.Second):
+		}
 	}
 
 	if ctx.Err() != nil {
@@ -404,9 +457,10 @@ func (m *Manager) runLoop(ctx context.Context, done chan struct{}, plan Pipeline
 	lastStderrMu.Lock()
 	errDetail := lastStderr
 	lastStderrMu.Unlock()
-	lastScrcpyErrMu.Lock()
-	scrcpyDetail := lastScrcpyErr
-	lastScrcpyErrMu.Unlock()
+	scrcpyDetail := ""
+	if scrcpyErrFn != nil {
+		scrcpyDetail = scrcpyErrFn()
+	}
 
 	if waitErr != nil || (readErr != nil && !errors.Is(readErr, io.EOF)) {
 		msg := fmt.Sprintf("pipeline exited: %v", waitErr)

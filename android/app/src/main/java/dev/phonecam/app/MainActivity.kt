@@ -11,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -27,11 +28,16 @@ import dev.phonecam.app.model.TransportMode
 import dev.phonecam.app.model.VideoCodec
 import dev.phonecam.app.network.ControlWebSocketClient
 import dev.phonecam.app.prefs.SettingsRepository
+import dev.phonecam.app.service.CameraStreamService
 import dev.phonecam.app.telemetry.DeviceMonitor
 import dev.phonecam.app.ui.MainScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: SettingsRepository
@@ -44,24 +50,33 @@ class MainActivity : ComponentActivity() {
     private var streamState by mutableStateOf(StreamState.IDLE)
     private var wsConnected by mutableStateOf(false)
     private var errorMessage by mutableStateOf<String?>(null)
+    private val debugLogs = mutableStateListOf<String>()
 
     private var transport by mutableStateOf(TransportMode.USB)
     private var hostIp by mutableStateOf("192.168.1.100")
     private var activeLens by mutableStateOf(LensType.REAR_MAIN)
     private var availableLenses by mutableStateOf<Map<LensType, LensCandidate>>(emptyMap())
-    private var resolution by mutableStateOf(ResolutionPreset.FHD_60)
+    private var resolution by mutableStateOf(ResolutionPreset.FHD_30)
     private var codec by mutableStateOf(VideoCodec.H264)
     private var dimScreen by mutableStateOf(false)
     private var controls by mutableStateOf(CameraControls())
     private var telemetry by mutableStateOf(PhoneTelemetry())
     private var previewSurface: Surface? = null
 
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasPermission = granted
         if (granted) {
-            availableLenses = LensDiscovery.discover(cameraManager)
+            appendLog("Camera permission granted")
+            if (errorMessage == "ERR: camera denied") errorMessage = null
+            discoverLensesSafely()
+        } else {
+            appendLog("ERR: camera permission denied")
+            errorMessage = "ERR: camera denied"
+            streamState = StreamState.ERROR
         }
     }
 
@@ -85,9 +100,11 @@ class MainActivity : ComponentActivity() {
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
+
         if (hasPermission) {
-            availableLenses = LensDiscovery.discover(cameraManager)
+            discoverLensesSafely()
         } else {
+            appendLog("Requesting camera permission")
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
 
@@ -96,15 +113,19 @@ class MainActivity : ComponentActivity() {
             onStats = { fps, mbps ->
                 runOnUiThread {
                     telemetry = telemetry.copy(actualFps = fps, actualBitrateMbps = mbps)
-                    if (fps > 0f && streamState == StreamState.CONNECTING) {
+                    if (fps > 0f && streamState != StreamState.LIVE) {
                         streamState = StreamState.LIVE
+                        errorMessage = null
                     }
                 }
             },
+            onLog = { msg -> appendLog(msg) },
             onError = { msg ->
                 runOnUiThread {
                     errorMessage = msg
-                    streamState = StreamState.ERROR
+                    if (streamState != StreamState.IDLE) {
+                        streamState = StreamState.ERROR
+                    }
                 }
             }
         )
@@ -113,17 +134,20 @@ class MainActivity : ComponentActivity() {
             onConnected = {
                 runOnUiThread {
                     wsConnected = true
-                    if (streamState == StreamState.ERROR) errorMessage = null
+                    if (errorMessage?.startsWith("ERR: ws") == true) {
+                        errorMessage = null
+                    }
                 }
             },
             onDisconnected = { err ->
                 runOnUiThread {
                     wsConnected = false
-                    if (err != null && streamState == StreamState.IDLE) {
+                    if (err != null && streamState != StreamState.LIVE) {
                         errorMessage = err
                     }
                 }
             },
+            onLog = { msg -> appendLog(msg) },
             onControlsUpdate = { nextControls ->
                 runOnUiThread {
                     controls = nextControls
@@ -139,20 +163,23 @@ class MainActivity : ComponentActivity() {
 
         wsClient.connect(prefs.effectiveHost(), prefs.wsPort)
 
-        lifecycleScope.launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
                 val battery = deviceMonitor.readBatteryPercent()
                 val thermal = deviceMonitor.readThermalStatus()
-                telemetry = telemetry.copy(
+                val snapshot = telemetry.copy(
                     batteryPercent = battery,
                     thermalStatus = thermal,
                     width = resolution.width,
                     height = resolution.height,
                     activeLens = activeLens
                 )
+                runOnUiThread {
+                    telemetry = snapshot
+                }
                 if (wsConnected) {
                     wsClient.sendTelemetry(
-                        telemetry,
+                        snapshot,
                         streaming = streamState == StreamState.LIVE || streamState == StreamState.CONNECTING
                     )
                 }
@@ -165,6 +192,7 @@ class MainActivity : ComponentActivity() {
                 streamState = streamState,
                 wsConnected = wsConnected,
                 errorMessage = errorMessage,
+                debugLogs = debugLogs,
                 transport = transport,
                 hostIp = hostIp,
                 activeLens = activeLens,
@@ -184,6 +212,8 @@ class MainActivity : ComponentActivity() {
                 onTransportChange = { next ->
                     transport = next
                     prefs.transportMode = next
+                    errorMessage = null
+                    appendLog("Transport -> ${next.label} (${prefs.effectiveHost()})")
                     wsClient.connect(prefs.effectiveHost(), prefs.wsPort)
                     if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
                         restartStream()
@@ -199,6 +229,7 @@ class MainActivity : ComponentActivity() {
                 onResolutionChange = { preset ->
                     resolution = preset
                     prefs.resolutionPreset = preset
+                    appendLog("Format -> ${preset.label}")
                     if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
                         restartStream()
                     }
@@ -206,6 +237,7 @@ class MainActivity : ComponentActivity() {
                 onCodecChange = { nextCodec ->
                     codec = nextCodec
                     prefs.codec = nextCodec
+                    appendLog("Codec -> ${nextCodec.label}")
                     if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
                         restartStream()
                     }
@@ -229,26 +261,61 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun discoverLensesSafely() {
+        runCatching {
+            availableLenses = LensDiscovery.discover(cameraManager)
+            appendLog("Lenses detected: ${availableLenses.keys.joinToString { it.label }}")
+        }.onFailure { err ->
+            appendLog("ERR: lens scan failed (${err.message})")
+        }
+    }
+
+    private fun appendLog(line: String) {
+        val stamped = "${timeFmt.format(Date())} $line"
+        runOnUiThread {
+            debugLogs.add(stamped)
+            while (debugLogs.size > 10) {
+                debugLogs.removeAt(0)
+            }
+        }
+    }
+
     private fun switchLens(nextLens: LensType) {
         if (nextLens == activeLens) return
         activeLens = nextLens
         prefs.lensType = nextLens
+        appendLog("Lens -> ${nextLens.label}")
         if (streamState == StreamState.LIVE || streamState == StreamState.CONNECTING) {
             restartStream()
         }
     }
 
     private fun startStream() {
-        errorMessage = null
+        if (!hasPermission) {
+            errorMessage = "ERR: camera denied"
+            streamState = StreamState.ERROR
+            appendLog("ERR: camera permission denied")
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+
+        if (availableLenses.isEmpty()) {
+            discoverLensesSafely()
+        }
+
         val candidate = availableLenses[activeLens]
             ?: availableLenses[LensType.REAR_MAIN]
             ?: availableLenses.values.firstOrNull()
         if (candidate == null) {
-            errorMessage = "No camera hardware found"
+            errorMessage = "ERR: no camera found"
             streamState = StreamState.ERROR
+            appendLog("ERR: no camera hardware found")
             return
         }
+
+        errorMessage = null
         streamState = StreamState.CONNECTING
+        CameraStreamService.start(this)
         wsClient.connect(prefs.effectiveHost(), prefs.wsPort)
         pipeline.start(
             cameraId = candidate.cameraId,
@@ -268,18 +335,24 @@ class MainActivity : ComponentActivity() {
 
     private fun stopStream() {
         pipeline.stop()
+        CameraStreamService.stop(this)
         streamState = StreamState.IDLE
+        errorMessage = null
+        appendLog("Stream stopped")
     }
 
     private fun applyScreenDim(dim: Boolean) {
-        val lp = window.attributes
-        lp.screenBrightness = if (dim) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-        window.attributes = lp
+        runCatching {
+            val lp = window.attributes
+            lp.screenBrightness = if (dim) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            window.attributes = lp
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         pipeline.stop()
-        wsClient.disconnect()
+        CameraStreamService.stop(this)
+        wsClient.destroy()
     }
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 )
 
 const (
@@ -45,36 +46,76 @@ func ReadFramedH264Stream(r io.Reader, dst io.Writer) error {
 	}
 }
 
-// ListenTCPVideoIngest accepts a connection from the Android companion app on listenAddr
-// (via LAN Wi-Fi or USB `adb reverse tcp:9000 tcp:9000`) and forwards raw Annex-B video
-// frames into dst until ctx is cancelled or the client disconnects.
-func ListenTCPVideoIngest(ctx context.Context, listenAddr string, dst io.WriteCloser) error {
+// StartPersistentTCPServer listens on listenAddr (e.g. ":9000", bound on all interfaces)
+// and dispatches each incoming Android companion stream to onStream as raw Annex-B bytes.
+func StartPersistentTCPServer(ctx context.Context, listenAddr string, onStream func(codec string, stream io.ReadCloser)) error {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", listenAddr, err)
 	}
-	defer ln.Close()
-	defer dst.Close()
+	log.Printf("[tcp-ingest] Listening on %s for Android companion streams", ln.Addr().String())
 
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
 
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
+	go func() {
+		defer ln.Close()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("[tcp-ingest] accept error: %v", err)
+				continue
 			}
-			return err
+
+			go handleTCPClient(ctx, conn, onStream)
 		}
-		log.Printf("[tcp-ingest] Android video stream connected from %s", conn.RemoteAddr())
-		readErr := ReadFramedH264Stream(conn, dst)
-		_ = conn.Close()
-		if readErr != nil && ctx.Err() == nil {
-			log.Printf("[tcp-ingest] stream ended: %v", readErr)
-		}
-		return nil
+	}()
+	return nil
+}
+
+func handleTCPClient(ctx context.Context, conn net.Conn, onStream func(codec string, stream io.ReadCloser)) {
+	defer conn.Close()
+	remote := conn.RemoteAddr().String()
+	log.Printf("[tcp-ingest] Android video stream connected from %s", remote)
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var firstHdr [5]byte
+	if _, err := io.ReadFull(conn, firstHdr[:]); err != nil {
+		log.Printf("[tcp-ingest] %s closed before first frame: %v", remote, err)
+		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	firstLen := binary.BigEndian.Uint32(firstHdr[0:4])
+	if firstLen > 8*1024*1024 {
+		log.Printf("[tcp-ingest] %s invalid initial frame length %d", remote, firstLen)
+		return
+	}
+
+	codec := "h264"
+	if (firstHdr[4] & FrameFlagHEVC) != 0 {
+		codec = "hevc"
+	}
+
+	pr, pw := io.Pipe()
+	go func() {
+		defer pw.Close()
+		if firstLen > 0 {
+			if _, err := io.CopyN(pw, conn, int64(firstLen)); err != nil {
+				return
+			}
+		}
+		if err := ReadFramedH264Stream(conn, pw); err != nil && ctx.Err() == nil {
+			log.Printf("[tcp-ingest] %s ended: %v", remote, err)
+		}
+	}()
+
+	onStream(codec, pr)
+	_ = pr.Close()
+	log.Printf("[tcp-ingest] Android video stream disconnected (%s)", remote)
 }
