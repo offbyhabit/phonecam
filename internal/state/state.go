@@ -78,7 +78,8 @@ type ImageAdjustments struct {
 type EffectSettings struct {
 	ColorLUT  ColorLUT `json:"colorLut"`
 	FilmGrain float64  `json:"filmGrain"` // 0.0 .. 1.0
-	Mirror    bool     `json:"mirror"`
+	Rotation  int      `json:"rotation"`  // 0, 90, 180, 270
+	FlipH     bool     `json:"flipH"`
 }
 
 // BackgroundSettings configures the backend AI segmentation/background stage.
@@ -156,7 +157,8 @@ func NewStore(v4l2Device string, width, height, fps, bitrateKbps int, demo bool)
 			Effects: EffectSettings{
 				ColorLUT:  LUTNone,
 				FilmGrain: 0.0,
-				Mirror:    false,
+				Rotation:  0,
+				FlipH:     false,
 			},
 			Background: BackgroundSettings{
 				Mode:        BGNone,
@@ -259,6 +261,11 @@ func sanitize(st *CameraState) {
 	st.Adjustments.Sharpness = clamp(st.Adjustments.Sharpness, 0.0, 2.0)
 	st.Adjustments.Vignette = clamp(st.Adjustments.Vignette, 0.0, 1.0)
 	st.Effects.FilmGrain = clamp(st.Effects.FilmGrain, 0.0, 1.0)
+	switch st.Effects.Rotation {
+	case 0, 90, 180, 270:
+	default:
+		st.Effects.Rotation = 0
+	}
 
 	if st.Connection.WiFiPort <= 0 || st.Connection.WiFiPort > 65535 {
 		st.Connection.WiFiPort = 5555

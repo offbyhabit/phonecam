@@ -64,6 +64,7 @@ const sliders = {
 };
 
 // Effects & Background
+const rotateSegmented = document.getElementById('rotateSegmented');
 const lutSegmented = document.getElementById('lutSegmented');
 const slFilmGrain = document.getElementById('slFilmGrain');
 const valFilmGrain = document.getElementById('valFilmGrain');
@@ -118,7 +119,7 @@ function renderLoop() {
   if (streamAttached && mjpegImg.complete && mjpegImg.naturalWidth > 0) {
     const iw = mjpegImg.naturalWidth;
     const ih = mjpegImg.naturalHeight;
-    const scale = Math.max(w / iw, h / ih);
+    const scale = iw < ih ? Math.min(w / iw, h / ih) : Math.max(w / iw, h / ih);
     const dw = iw * scale;
     const dh = ih * scale;
     ctx.drawImage(mjpegImg, (w - dw) / 2, (h - dh) / 2, dw, dh);
@@ -285,11 +286,12 @@ function applyState(st) {
   }
 
   lutSegmented.value = st.effects.colorLut || 'none';
+  rotateSegmented.value = String(st.effects.rotation || 0);
   if (!slFilmGrain.contains(document.activeElement)) {
     slFilmGrain.value = st.effects.filmGrain;
   }
   valFilmGrain.textContent = Number(slFilmGrain.value).toFixed(2);
-  chkMirror.checked = !!st.effects.mirror;
+  chkMirror.checked = !!st.effects.flipH;
 
   bgSegmented.value = st.background.mode || 'none';
   chkAiBlurToggle.checked = st.background.mode === 'soft_blur' || st.background.mode === 'heavy_blur';
@@ -502,7 +504,11 @@ for (const [key, item] of Object.entries(sliders)) {
   });
 }
 
-// Look / Effects
+// Orientation & Look / Effects
+rotateSegmented.addEventListener('change', (e) => {
+  sendWS('set_effects', { rotation: parseInt(e.detail.value, 10) || 0 });
+});
+
 lutSegmented.addEventListener('change', (e) => {
   sendWS('set_effects', { colorLut: e.detail.value });
 });
@@ -513,7 +519,7 @@ slFilmGrain.addEventListener('input', () => {
 });
 
 chkMirror.addEventListener('change', () => {
-  sendWS('set_effects', { mirror: chkMirror.checked });
+  sendWS('set_effects', { flipH: chkMirror.checked });
 });
 
 // Matte / AI Background

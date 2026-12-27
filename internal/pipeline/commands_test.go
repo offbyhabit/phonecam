@@ -57,7 +57,8 @@ func TestBuildPipelinePlanRTSPAndFilterGraph(t *testing.T) {
 		s.Adjustments.Vignette = 0.35
 		s.Effects.ColorLUT = state.LUTCinematic
 		s.Effects.FilmGrain = 0.25
-		s.Effects.Mirror = true
+		s.Effects.Rotation = 90
+		s.Effects.FlipH = true
 		s.Background.Mode = state.BGSoftBlur
 	})
 
@@ -73,7 +74,7 @@ func TestBuildPipelinePlanRTSPAndFilterGraph(t *testing.T) {
 	if !strings.Contains(plan.Filter.Shell, "/dev/video10") {
 		t.Fatalf("expected /dev/video10 output in ffmpeg command: %s", plan.Filter.Shell)
 	}
-	for _, token := range []string{"gblur=sigma=10", "hflip", "crop=iw/1.500", "colorbalance=", "unsharp=", "vignette=", "noise=alls=", "split=2[v4l2_raw][prev_raw]"} {
+	for _, token := range []string{"gblur=sigma=10", "transpose=1", "hflip", "crop=iw/1.500", "scale=1080:1920", "colorbalance=", "unsharp=", "vignette=", "noise=alls=", "split=2[v4l2_raw][prev_raw]"} {
 		if !strings.Contains(plan.FilterGraph, token) {
 			t.Fatalf("expected %q in filter graph: %s", token, plan.FilterGraph)
 		}

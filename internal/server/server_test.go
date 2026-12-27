@@ -81,9 +81,10 @@ func TestHTTPAndWSControlFlow(t *testing.T) {
 		t.Fatalf("expected init ws message, got %s", string(initRaw))
 	}
 
-	// Send set_adjustments + set_background
+	// Send set_adjustments + set_background + set_effects
 	sendClientWSFrame(t, rawConn, `{"type":"set_adjustments","id":"1","payload":{"exposure":0.4,"whiteBalance":4800,"zoom":1.5}}`)
 	sendClientWSFrame(t, rawConn, `{"type":"set_background","id":"2","payload":{"mode":"heavy_blur"}}`)
+	sendClientWSFrame(t, rawConn, `{"type":"set_effects","id":"3","payload":{"rotation":90,"flipH":true}}`)
 
 	// Fetch REST state to verify mutations persisted and clamped
 	stRes, err := http.Get(ts.URL + "/api/state")
@@ -91,8 +92,14 @@ func TestHTTPAndWSControlFlow(t *testing.T) {
 		t.Fatalf("GET /api/state failed: %v", err)
 	}
 	defer stRes.Body.Close()
-	// Wait briefly by reading a broadcast message from WS first so updates are guaranteed processed
-	_ = readServerWSFrame(t, br)
+	// Drain WS messages until ack id="3" arrives so all 3 mutations are guaranteed applied.
+	for {
+		raw := readServerWSFrame(t, br)
+		var m ServerMessage
+		if err := json.Unmarshal(raw, &m); err == nil && m.Type == "ack" && m.ID == "3" {
+			break
+		}
+	}
 
 	stRes2, err := http.Get(ts.URL + "/api/state")
 	if err != nil {
@@ -105,6 +112,9 @@ func TestHTTPAndWSControlFlow(t *testing.T) {
 	}
 	if st.Adjustments.Exposure != 0.4 || st.Adjustments.WhiteBalance != 4800 || st.Adjustments.Zoom != 1.5 {
 		t.Fatalf("unexpected adjustments after WS update: %+v", st.Adjustments)
+	}
+	if st.Effects.Rotation != 90 || !st.Effects.FlipH {
+		t.Fatalf("unexpected effects after WS update: %+v", st.Effects)
 	}
 }
 

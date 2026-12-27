@@ -1,9 +1,12 @@
 package dev.phonecam.app.ui
 
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.view.Surface
 import android.view.TextureView
+import kotlin.math.max
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -128,9 +131,12 @@ fun MainScreen(
         // Keep TextureView mounted when camera permission is granted so SurfaceTexture is ready
         // before Start Stream is pressed, avoiding Camera2 reopen races.
         if (hasCameraPermission) {
+            val activeCandidate = availableLenses[activeLens] ?: availableLenses[LensType.REAR_MAIN]
             LiveCameraPreview(
                 bufferWidth = resolution.width,
                 bufferHeight = resolution.height,
+                sensorOrientation = activeCandidate?.sensorOrientation ?: 90,
+                isFrontCamera = activeLens == LensType.FRONT,
                 modifier = Modifier.fillMaxSize(),
                 onSurfaceChanged = onPreviewSurfaceChanged
             )
@@ -635,6 +641,8 @@ private fun GlassSegmentedTrack(
 private fun LiveCameraPreview(
     bufferWidth: Int,
     bufferHeight: Int,
+    sensorOrientation: Int,
+    isFrontCamera: Boolean,
     modifier: Modifier = Modifier,
     onSurfaceChanged: (Surface?) -> Unit
 ) {
@@ -653,6 +661,17 @@ private fun LiveCameraPreview(
         update = { tv ->
             runCatching {
                 tv.surfaceTexture?.setDefaultBufferSize(bufferWidth, bufferHeight)
+                if (tv.width > 0 && tv.height > 0) {
+                    configureTransform(
+                        textureView = tv,
+                        viewWidth = tv.width,
+                        viewHeight = tv.height,
+                        bufferWidth = bufferWidth,
+                        bufferHeight = bufferHeight,
+                        sensorOrientation = sensorOrientation,
+                        isFrontCamera = isFrontCamera
+                    )
+                }
             }
         },
         factory = { context ->
@@ -661,6 +680,15 @@ private fun LiveCameraPreview(
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                         runCatching {
                             st.setDefaultBufferSize(bufferWidth, bufferHeight)
+                            configureTransform(
+                                textureView = this@apply,
+                                viewWidth = w,
+                                viewHeight = h,
+                                bufferWidth = bufferWidth,
+                                bufferHeight = bufferHeight,
+                                sensorOrientation = sensorOrientation,
+                                isFrontCamera = isFrontCamera
+                            )
                             val s = Surface(st)
                             activeSurfaceHolder[0] = s
                             onSurfaceChanged(s)
@@ -669,7 +697,19 @@ private fun LiveCameraPreview(
                         }
                     }
 
-                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                        runCatching {
+                            configureTransform(
+                                textureView = this@apply,
+                                viewWidth = w,
+                                viewHeight = h,
+                                bufferWidth = bufferWidth,
+                                bufferHeight = bufferHeight,
+                                sensorOrientation = sensorOrientation,
+                                isFrontCamera = isFrontCamera
+                            )
+                        }
+                    }
 
                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                         runCatching { activeSurfaceHolder[0]?.release() }
@@ -683,6 +723,61 @@ private fun LiveCameraPreview(
             }
         }
     )
+}
+
+private fun configureTransform(
+    textureView: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    bufferWidth: Int,
+    bufferHeight: Int,
+    sensorOrientation: Int,
+    isFrontCamera: Boolean
+) {
+    if (viewWidth <= 0 || viewHeight <= 0 || bufferWidth <= 0 || bufferHeight <= 0) return
+
+    val rotation = textureView.display?.rotation ?: Surface.ROTATION_0
+    val matrix = Matrix()
+    val centerX = viewWidth / 2f
+    val centerY = viewHeight / 2f
+
+    // Determine effective upright content dimensions after Android's sensor-to-natural rotation
+    val swapped = (sensorOrientation == 90 || sensorOrientation == 270)
+    val displayLandscape = (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270)
+
+    if (displayLandscape) {
+        val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+        val bufferRect = RectF(0f, 0f, bufferHeight.toFloat(), bufferWidth.toFloat())
+        bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
+        matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+
+        val scale = max(
+            viewHeight.toFloat() / bufferHeight.toFloat(),
+            viewWidth.toFloat() / bufferWidth.toFloat()
+        )
+        matrix.postScale(scale, scale, centerX, centerY)
+        matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
+    } else {
+        // Portrait (ROTATION_0 or ROTATION_180): TextureView already rotates the Camera2 buffer
+        // upright by sensorOrientation, but stretches (contentW x contentH) to (viewW x viewH).
+        // Undo the non-uniform stretch and apply uniform center-crop scaling.
+        val contentW = (if (swapped) bufferHeight else bufferWidth).toFloat()
+        val contentH = (if (swapped) bufferWidth else bufferHeight).toFloat()
+        val coverScale = max(viewWidth / contentW, viewHeight / contentH)
+        val sx = (contentW * coverScale) / viewWidth.toFloat()
+        val sy = (contentH * coverScale) / viewHeight.toFloat()
+        matrix.setScale(sx, sy, centerX, centerY)
+
+        if (rotation == Surface.ROTATION_180) {
+            matrix.postRotate(180f, centerX, centerY)
+        }
+    }
+
+    if (isFrontCamera) {
+        matrix.postScale(-1f, 1f, centerX, centerY)
+    }
+
+    textureView.setTransform(matrix)
 }
 
 @Composable

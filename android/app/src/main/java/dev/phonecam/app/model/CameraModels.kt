@@ -64,7 +64,8 @@ data class PhoneTelemetry(
 data class LensCandidate(
     val type: LensType,
     val cameraId: String,
-    val focalLengthMm: Float
+    val focalLengthMm: Float,
+    val sensorOrientation: Int = 90
 )
 
 data class DiscoveredHost(

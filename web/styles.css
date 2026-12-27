@@ -587,6 +587,25 @@ select:focus {
   gap: 12px 16px;
 }
 
+.image-orientation-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 0.5px solid rgba(255, 255, 255, 0.10);
+}
+
+.orient-rotate {
+  flex: 1;
+  max-width: 340px;
+}
+
+.orient-mirror {
+  flex: none;
+}
+
 .slider-item {
   display: flex;
   flex-direction: column;

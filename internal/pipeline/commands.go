@@ -139,15 +139,29 @@ func BuildFilterGraph(st state.CameraState, aiStage BackgroundStage, writeV4L2 b
 	// Stage 2: Image adjustments & effects filter chain on native stream.
 	var filters []string
 
-	if fx.Mirror {
+	switch fx.Rotation {
+	case 90:
+		filters = append(filters, "transpose=1")
+	case 180:
+		filters = append(filters, "hflip,vflip")
+	case 270:
+		filters = append(filters, "transpose=2")
+	}
+
+	if fx.FlipH {
 		filters = append(filters, "hflip")
 	}
 
-	// Digital Zoom via centered crop + Lanczos upscale back to native WxH.
+	outW, outH := w, h
+	if fx.Rotation == 90 || fx.Rotation == 270 {
+		outW, outH = h, w
+	}
+
+	// Digital Zoom via centered crop + Lanczos upscale back to oriented WxH.
 	if adj.Zoom > 1.01 {
 		filters = append(filters, fmt.Sprintf(
 			"crop=iw/%.3f:ih/%.3f:(iw-iw/%.3f)/2:(ih-ih/%.3f)/2,scale=%d:%d:flags=lanczos",
-			adj.Zoom, adj.Zoom, adj.Zoom, adj.Zoom, w, h,
+			adj.Zoom, adj.Zoom, adj.Zoom, adj.Zoom, outW, outH,
 		))
 	}
 

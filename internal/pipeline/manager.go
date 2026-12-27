@@ -37,6 +37,7 @@ type Manager struct {
 	mu         sync.Mutex
 	cancelRun  context.CancelFunc
 	runDone    chan struct{}
+	androidSrc *AndroidStreamSource
 	restartSeq uint64
 	debounceMu sync.Mutex
 	debounce   *time.Timer
@@ -108,15 +109,19 @@ func (m *Manager) StartAndroidIngestServer(parentCtx context.Context) error {
 	if m.cfg.IngestAddr == "" {
 		return nil
 	}
-	return StartPersistentTCPServer(parentCtx, m.cfg.IngestAddr, func(codec string, stream io.ReadCloser) {
-		m.handleIncomingAndroidStream(parentCtx, codec, stream)
+	return StartPersistentTCPServer(parentCtx, m.cfg.IngestAddr, func(src *AndroidStreamSource) {
+		m.handleIncomingAndroidStream(parentCtx, src)
 	})
 }
 
-func (m *Manager) handleIncomingAndroidStream(parentCtx context.Context, codec string, stream io.ReadCloser) {
+func (m *Manager) handleIncomingAndroidStream(parentCtx context.Context, src *AndroidStreamSource) {
 	m.Stop()
 
-	st := m.store.Update(func(s *state.CameraState) {
+	m.mu.Lock()
+	m.androidSrc = src
+	m.mu.Unlock()
+
+	m.store.Update(func(s *state.CameraState) {
 		s.Connection.Mode = state.ModeAndroid
 		s.Telemetry.Status = state.StatusConnecting
 		s.Telemetry.LastError = ""
@@ -124,15 +129,48 @@ func (m *Manager) handleIncomingAndroidStream(parentCtx context.Context, codec s
 		s.Telemetry.UptimeSec = 0
 	})
 
-	report := m.Probe(parentCtx)
-	if !report.FFmpegFound {
-		_ = stream.Close()
-		m.failPipeline(fmt.Errorf("ffmpeg binary %q not found", m.cfg.FFmpegBin))
+	if err := m.launchAndroidFFmpeg(parentCtx, src, false); err != nil {
+		src.Close()
+		m.failPipeline(err)
 		return
 	}
 
+	// Wait for the TCP source to close, then let FFmpeg finish draining stdin EOF
+	// before clearing active source state.
+	select {
+	case <-src.Done():
+	case <-parentCtx.Done():
+		m.stopRunOnly()
+	}
+
+	m.mu.Lock()
+	isSame := m.androidSrc == src
+	doneCh := m.runDone
+	if isSame {
+		m.androidSrc = nil
+	}
+	m.mu.Unlock()
+	if isSame && doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			m.stopRunOnly()
+		}
+	}
+}
+
+func (m *Manager) launchAndroidFFmpeg(parentCtx context.Context, src *AndroidStreamSource, waitForKeyframe bool) error {
+	report := m.Probe(parentCtx)
+	if !report.FFmpegFound {
+		return fmt.Errorf("ffmpeg binary %q not found", m.cfg.FFmpegBin)
+	}
+
+	st := m.store.Snapshot()
 	writeV4L2 := report.V4L2.Exists && report.V4L2.Writable
-	plan := BuildAndroidPlan(m.cfg, st, m.aiStage, writeV4L2, codec)
+	plan := BuildAndroidPlan(m.cfg, st, m.aiStage, writeV4L2, src.Codec)
+
+	pr, pw := io.Pipe()
+	src.AttachSink(pw, waitForKeyframe)
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
@@ -141,14 +179,15 @@ func (m *Manager) handleIncomingAndroidStream(parentCtx context.Context, codec s
 	m.runDone = done
 	m.mu.Unlock()
 
-	defer func() {
-		_ = stream.Close()
-		close(done)
-	}()
-
 	ffmpegCmd := exec.CommandContext(ctx, plan.Filter.Binary, plan.Filter.Args...)
-	ffmpegCmd.Stdin = stream
-	m.runFFmpegOutputLoop(ctx, ffmpegCmd, nil, nil, nil)
+	ffmpegCmd.Stdin = pr
+
+	go func() {
+		defer close(done)
+		defer pr.Close()
+		m.runFFmpegOutputLoop(ctx, ffmpegCmd, nil, nil, nil)
+	}()
+	return nil
 }
 
 // Start launches the active camera pipeline in the background.
@@ -206,13 +245,9 @@ func (m *Manager) Start(parentCtx context.Context) error {
 	return nil
 }
 
-// ScheduleRestart debounces pipeline restarts when UI sliders move rapidly.
+// ScheduleRestart debounces pipeline restarts when UI sliders or orientation controls change.
 func (m *Manager) ScheduleRestart(parentCtx context.Context, delay time.Duration) {
 	st := m.store.Snapshot()
-	if st.Connection.Mode == state.ModeAndroid {
-		// Active Android TCP stream is owned by the incoming :9000 socket; don't drop it.
-		return
-	}
 	if st.Telemetry.Status != state.StatusStreaming && st.Telemetry.Status != state.StatusConnecting {
 		return
 	}
@@ -227,14 +262,24 @@ func (m *Manager) ScheduleRestart(parentCtx context.Context, delay time.Duration
 		if atomic.LoadUint64(&m.restartSeq) != seq {
 			return
 		}
+		m.mu.Lock()
+		src := m.androidSrc
+		m.mu.Unlock()
+		if m.store.Snapshot().Connection.Mode == state.ModeAndroid && src != nil {
+			// Keep the Android TCP socket alive and swap only the FFmpeg filter process.
+			m.stopRunOnly()
+			if err := m.launchAndroidFFmpeg(parentCtx, src, true); err != nil {
+				log.Printf("android filter restart error: %v", err)
+			}
+			return
+		}
 		if err := m.Start(parentCtx); err != nil {
 			log.Printf("pipeline restart error: %v", err)
 		}
 	})
 }
 
-// Stop terminates any running ingest or filter processes.
-func (m *Manager) Stop() {
+func (m *Manager) stopRunOnly() {
 	m.mu.Lock()
 	cancel := m.cancelRun
 	done := m.runDone
@@ -251,6 +296,18 @@ func (m *Manager) Stop() {
 		case <-time.After(3 * time.Second):
 		}
 	}
+}
+
+// Stop terminates any running ingest or filter processes.
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	src := m.androidSrc
+	m.androidSrc = nil
+	m.mu.Unlock()
+	if src != nil {
+		src.Close()
+	}
+	m.stopRunOnly()
 
 	m.store.Update(func(s *state.CameraState) {
 		if s.Telemetry.Status != state.StatusError {

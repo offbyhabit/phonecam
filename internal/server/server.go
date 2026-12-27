@@ -309,6 +309,8 @@ func (s *Server) dispatchWSCommand(conn *ws.Conn, msg ControlMessage) {
 		var payload struct {
 			ColorLUT  *state.ColorLUT `json:"colorLut"`
 			FilmGrain *float64        `json:"filmGrain"`
+			Rotation  *int            `json:"rotation"`
+			FlipH     *bool           `json:"flipH"`
 			Mirror    *bool           `json:"mirror"`
 		}
 		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
@@ -322,8 +324,13 @@ func (s *Server) dispatchWSCommand(conn *ws.Conn, msg ControlMessage) {
 			if payload.FilmGrain != nil {
 				st.Effects.FilmGrain = *payload.FilmGrain
 			}
-			if payload.Mirror != nil {
-				st.Effects.Mirror = *payload.Mirror
+			if payload.Rotation != nil {
+				st.Effects.Rotation = *payload.Rotation
+			}
+			if payload.FlipH != nil {
+				st.Effects.FlipH = *payload.FlipH
+			} else if payload.Mirror != nil {
+				st.Effects.FlipH = *payload.Mirror
 			}
 		})
 		s.manager.ScheduleRestart(s.appCtx, 180*time.Millisecond)
@@ -435,7 +442,7 @@ func (s *Server) dispatchWSCommand(conn *ws.Conn, msg ControlMessage) {
 	case "reset_defaults":
 		s.store.Update(func(st *state.CameraState) {
 			st.Adjustments = state.DefaultAdjustments()
-			st.Effects = state.EffectSettings{ColorLUT: state.LUTNone, FilmGrain: 0, Mirror: false}
+			st.Effects = state.EffectSettings{ColorLUT: state.LUTNone, FilmGrain: 0, Rotation: 0, FlipH: false}
 			st.Background.Mode = state.BGNone
 		})
 		s.manager.ScheduleRestart(s.appCtx, 120*time.Millisecond)
